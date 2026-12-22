@@ -1,0 +1,18 @@
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Authors>Bannerlord Watchdog Team</Authors>
+    <Product>Bannerlord.Watchdog</Product>
+    <Copyright>Copyright © 2026</Copyright>
+
+    <!-- Auto-detect Bannerlord Game Path -->
+    <BannerlordGameDir Condition="'$(BANNERLORD_GAME_DIR)' != ''">$(BANNERLORD_GAME_DIR)</BannerlordGameDir>
+    <BannerlordGameDir Condition="'$(BannerlordGameDir)' == '' and Exists('Y:\SteamLibrary\steamapps\common\Mount &amp; Blade II Bannerlord')">Y:\SteamLibrary\steamapps\common\Mount &amp; Blade II Bannerlord</BannerlordGameDir>
+    <BannerlordGameDir Condition="'$(BannerlordGameDir)' == '' and Exists('C:\Program Files (x86)\Steam\steamapps\common\Mount &amp; Blade II Bannerlord')">C:\Program Files (x86)\Steam\steamapps\common\Mount &amp; Blade II Bannerlord</BannerlordGameDir>
+    <BannerlordBinDir>$(BannerlordGameDir)\bin\Win64_Shipping_Client</BannerlordBinDir>
+    <HasBannerlordInstall Condition="Exists('$(BannerlordBinDir)\TaleWorlds.MountAndBlade.dll')">true</HasBannerlordInstall>
+    <HasBannerlordInstall Condition="'$(HasBannerlordInstall)' == ''">false</HasBannerlordInstall>
+  </PropertyGroup>
+</Project>

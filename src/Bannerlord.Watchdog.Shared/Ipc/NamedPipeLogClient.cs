@@ -1,0 +1,181 @@
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.IO.Pipes;
+using System.Text;
+using System.Threading;
+using Bannerlord.Watchdog.Shared.Models;
+using Bannerlord.Watchdog.Shared.Utils;
+
+namespace Bannerlord.Watchdog.Shared.Ipc;
+
+public class NamedPipeLogClient : IDisposable
+{
+    private readonly string _pipeName;
+    private readonly ConcurrentQueue<string> _sendQueue = new ConcurrentQueue<string>();
+    private readonly AutoResetEvent _enqueueEvent = new AutoResetEvent(false);
+    private readonly object _writeLock = new object();
+    private CancellationTokenSource? _cts;
+    private Thread? _workerThread;
+    private NamedPipeClientStream? _pipeClient;
+    private StreamWriter? _writer;
+    private bool _isDisposed;
+
+    public bool IsConnected => _pipeClient != null && _pipeClient.IsConnected;
+
+    public NamedPipeLogClient(string pipeName = IpcConstants.PipeName)
+    {
+        _pipeName = pipeName;
+    }
+
+    public void Start()
+    {
+        if (_workerThread != null || _isDisposed) return;
+        _cts = new CancellationTokenSource();
+        _workerThread = new Thread(WorkerThreadMain)
+        {
+            Name = "BannerlordWatchdogIpcClient",
+            IsBackground = true
+        };
+        _workerThread.Start();
+    }
+
+    public void SendLog(LogMessageDto log)
+    {
+        Enqueue("log", log);
+    }
+
+    public void SendHeartbeat(HeartbeatDto heartbeat)
+    {
+        Enqueue("heartbeat", heartbeat);
+    }
+
+    public void SendCrashReport(CrashReportDto report)
+    {
+        var json = JsonHelper.Serialize(new
+        {
+            msgType = "crash",
+            payload = report
+        });
+
+        // Bounded lock wait to avoid deadlocking a crashing game thread if pipe buffer is blocked
+        bool lockTaken = false;
+        try
+        {
+            Monitor.TryEnter(_writeLock, 1500, ref lockTaken);
+            if (lockTaken && _writer != null && _pipeClient != null && _pipeClient.IsConnected)
+            {
+                _writer.WriteLine(json);
+                _writer.Flush();
+                return;
+            }
+        }
+        catch
+        {
+            // Fallback to queue if synchronous write fails
+        }
+        finally
+        {
+            if (lockTaken) Monitor.Exit(_writeLock);
+        }
+
+        _sendQueue.Enqueue(json);
+        try { _enqueueEvent.Set(); } catch { }
+    }
+
+    private void Enqueue<T>(string msgType, T payload)
+    {
+        if (_isDisposed) return;
+
+        if (_sendQueue.Count > 1000)
+        {
+            _sendQueue.TryDequeue(out _);
+        }
+
+        var json = JsonHelper.Serialize(new
+        {
+            msgType,
+            payload
+        });
+
+        _sendQueue.Enqueue(json);
+        try { _enqueueEvent.Set(); } catch { }
+    }
+
+    private void WorkerThreadMain()
+    {
+        var token = _cts?.Token ?? CancellationToken.None;
+
+        while (!token.IsCancellationRequested && !_isDisposed)
+        {
+            try
+            {
+                if (_pipeClient == null || !_pipeClient.IsConnected)
+                {
+                    CleanupConnection();
+                    _pipeClient = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.None);
+                    _pipeClient.Connect(1000);
+                    _writer = new StreamWriter(_pipeClient, Encoding.UTF8, 65536) { AutoFlush = true };
+                }
+
+                if (_sendQueue.IsEmpty)
+                {
+                    _enqueueEvent.WaitOne(500);
+                }
+
+                if (_pipeClient != null && _pipeClient.IsConnected && _writer != null)
+                {
+                    while (_sendQueue.TryDequeue(out var message))
+                    {
+                        lock (_writeLock)
+                        {
+                            if (_writer == null || _pipeClient == null || !_pipeClient.IsConnected) break;
+                            _writer.WriteLine(message);
+                        }
+                    }
+                }
+            }
+            catch (TimeoutException)
+            {
+                CleanupConnection();
+                Thread.Sleep(1000);
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (Exception)
+            {
+                CleanupConnection();
+                Thread.Sleep(1000);
+            }
+        }
+
+        CleanupConnection();
+    }
+
+    private void CleanupConnection()
+    {
+        lock (_writeLock)
+        {
+            try { _writer?.Dispose(); } catch { }
+            _writer = null;
+
+            try { _pipeClient?.Dispose(); } catch { }
+            _pipeClient = null;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_isDisposed) return;
+        _isDisposed = true;
+
+        try { _cts?.Cancel(); } catch { }
+        try { _enqueueEvent.Set(); } catch { }
+        CleanupConnection();
+
+        try { _enqueueEvent.Dispose(); } catch { }
+        try { _cts?.Dispose(); } catch { }
+    }
+}

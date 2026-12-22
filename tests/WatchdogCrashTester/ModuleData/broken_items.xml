@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Items>
+  <Item id="watchdog_broken_sword"
+        name="Currupted Test Blade"
+        type="OneHandedWeapon">
+    <ItemComponent>
+      <Weapon weapon_class="OneHandedSword" length="95" weight="1.2"
+    </ItemComponent>
+  <!-- Intentionally missing closing tags to trigger XmlException -->

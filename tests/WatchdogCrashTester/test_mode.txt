@@ -1,0 +1,8 @@
+0
+# Set to 1, 2, 3, 4, or 5 to auto-trigger that error when reaching Main Menu.
+# Leave 0 to trigger errors manually in-game using hotkeys:
+#   F6  -> Error #1: NullReferenceException (direct mod crash)
+#   F7  -> Error #2: Broken XML (XmlException on ModuleData/broken_items.xml)
+#   F8  -> Error #3: UnobservedTaskException (non-fatal async error; game stays alive)
+#   F9  -> Error #4: Harmony Prefix crash (or IndexOutOfRangeException if Harmony disabled)
+#   F10 -> Error #5: Fatal nested DivideByZeroException (full crash + recovery menu)

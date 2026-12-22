@@ -1,0 +1,30 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Bannerlord.Watchdog.Shared", "src\Bannerlord.Watchdog.Shared\Bannerlord.Watchdog.Shared.csproj", "{4740A39C-87F8-4A59-AC10-B1496DC540C1}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Bannerlord.Watchdog.SubModule", "src\Bannerlord.Watchdog.SubModule\Bannerlord.Watchdog.SubModule.csproj", "{3C46C9DF-BEB2-4E90-B0D1-163CE280B6E2}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Bannerlord.Watchdog.Cli", "src\Bannerlord.Watchdog.Cli\Bannerlord.Watchdog.Cli.csproj", "{8006E88B-D5D5-4F81-9964-16DA723EAE72}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{4740A39C-87F8-4A59-AC10-B1496DC540C1}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{4740A39C-87F8-4A59-AC10-B1496DC540C1}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{4740A39C-87F8-4A59-AC10-B1496DC540C1}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{4740A39C-87F8-4A59-AC10-B1496DC540C1}.Release|Any CPU.Build.0 = Release|Any CPU
+		{3C46C9DF-BEB2-4E90-B0D1-163CE280B6E2}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{3C46C9DF-BEB2-4E90-B0D1-163CE280B6E2}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{3C46C9DF-BEB2-4E90-B0D1-163CE280B6E2}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{3C46C9DF-BEB2-4E90-B0D1-163CE280B6E2}.Release|Any CPU.Build.0 = Release|Any CPU
+		{8006E88B-D5D5-4F81-9964-16DA723EAE72}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{8006E88B-D5D5-4F81-9964-16DA723EAE72}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{8006E88B-D5D5-4F81-9964-16DA723EAE72}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{8006E88B-D5D5-4F81-9964-16DA723EAE72}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal
