@@ -15,7 +15,13 @@ public class GlobalExceptionHandler
     private readonly TailLogBuffer _logBuffer;
     private int _handlingFatalCrash;
 
-    public static GamePhase CurrentPhase { get; set; } = GamePhase.EngineInit;
+    private static volatile int _currentPhase = (int)GamePhase.EngineInit;
+
+    public static GamePhase CurrentPhase
+    {
+        get => (GamePhase)_currentPhase;
+        set => _currentPhase = (int)value;
+    }
 
     public GlobalExceptionHandler(NamedPipeLogClient pipeClient, TailLogBuffer logBuffer)
     {
@@ -174,7 +180,8 @@ public class GlobalExceptionHandler
                 : Path.Combine(Path.GetTempPath(), "BannerlordWatchdog", "reports");
 
             Directory.CreateDirectory(dumpDir);
-            var filePath = Path.Combine(dumpDir, $"crash_{DateTime.UtcNow:yyyyMMdd_HHmmss}.json");
+            var shortId = !string.IsNullOrEmpty(report.Id) && report.Id.Length >= 8 ? report.Id.Substring(0, 8) : Guid.NewGuid().ToString("N").Substring(0, 8);
+            var filePath = Path.Combine(dumpDir, $"crash_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{shortId}.json");
             File.WriteAllText(filePath, json);
         }
         catch

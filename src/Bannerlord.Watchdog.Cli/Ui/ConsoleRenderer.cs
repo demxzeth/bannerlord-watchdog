@@ -12,6 +12,7 @@ public static class ConsoleRenderer
     private static bool _ansiEnabled;
     private static bool _ansiChecked;
     private static bool _spinnerActive;
+    public static volatile bool SuppressLiveLogs;
 
     private const int STD_INPUT_HANDLE = -10;
     private const int STD_OUTPUT_HANDLE = -11;
@@ -168,51 +169,62 @@ public static class ConsoleRenderer
             _ansiChecked = true;
             if (!Console.IsOutputRedirected)
             {
-                try
+                if (OperatingSystem.IsWindows())
                 {
-                    // Disable QuickEdit Mode so clicking inside the console NEVER freezes stdout / IPC
-                    var inHandle = GetStdHandle(STD_INPUT_HANDLE);
-                    if (inHandle != IntPtr.Zero && GetConsoleMode(inHandle, out uint inMode))
+                    try
                     {
-                        inMode &= ~ENABLE_QUICK_EDIT_MODE;
-                        inMode |= ENABLE_EXTENDED_FLAGS;
-                        SetConsoleMode(inHandle, inMode);
+                        // Disable QuickEdit Mode so clicking inside the console NEVER freezes stdout / IPC
+                        var inHandle = GetStdHandle(STD_INPUT_HANDLE);
+                        if (inHandle != IntPtr.Zero && GetConsoleMode(inHandle, out uint inMode))
+                        {
+                            inMode &= ~ENABLE_QUICK_EDIT_MODE;
+                            inMode |= ENABLE_EXTENDED_FLAGS;
+                            SetConsoleMode(inHandle, inMode);
+                        }
+
+                        var handle = GetStdHandle(STD_OUTPUT_HANDLE);
+                        if (handle != IntPtr.Zero && GetConsoleMode(handle, out uint mode))
+                        {
+                            if ((mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0)
+                            {
+                                SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+                            }
+                            if (GetConsoleMode(handle, out uint updated))
+                            {
+                                _ansiEnabled = (updated & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        _ansiEnabled = false;
                     }
 
-                    var handle = GetStdHandle(STD_OUTPUT_HANDLE);
-                    if (handle != IntPtr.Zero && GetConsoleMode(handle, out uint mode))
+                    try
                     {
-                        if ((mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0)
+                        int targetWidth = Math.Min(110, Console.LargestWindowWidth);
+                        int targetHeight = Math.Min(40, Console.LargestWindowHeight);
+                        if (targetWidth >= CanvasWidth)
                         {
-                            SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+                            if (Console.BufferWidth < targetWidth) Console.BufferWidth = targetWidth;
+                            if (Console.WindowWidth < targetWidth) Console.WindowWidth = targetWidth;
                         }
-                        if (GetConsoleMode(handle, out uint updated))
+                        if (targetHeight >= 32 && Console.WindowHeight < targetHeight)
                         {
-                            _ansiEnabled = (updated & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+                            Console.WindowHeight = targetHeight;
                         }
+                        Console.Title = "BANNERLORD WATCHDOG // SENTINEL";
                     }
+                    catch { }
                 }
-                catch
+                else
                 {
-                    _ansiEnabled = false;
+                    // Linux / SteamOS (Konsole, xterm, Kitty, etc.) supports ANSI TrueColor natively
+                    var noColor = Environment.GetEnvironmentVariable("NO_COLOR");
+                    var term = Environment.GetEnvironmentVariable("TERM");
+                    _ansiEnabled = string.IsNullOrEmpty(noColor) && !string.Equals(term, "dumb", StringComparison.OrdinalIgnoreCase);
+                    try { Console.Title = "BANNERLORD WATCHDOG // SENTINEL"; } catch { }
                 }
-
-                try
-                {
-                    int targetWidth = Math.Min(110, Console.LargestWindowWidth);
-                    int targetHeight = Math.Min(40, Console.LargestWindowHeight);
-                    if (targetWidth >= CanvasWidth)
-                    {
-                        if (Console.BufferWidth < targetWidth) Console.BufferWidth = targetWidth;
-                        if (Console.WindowWidth < targetWidth) Console.WindowWidth = targetWidth;
-                    }
-                    if (targetHeight >= 32 && Console.WindowHeight < targetHeight)
-                    {
-                        Console.WindowHeight = targetHeight;
-                    }
-                    Console.Title = "BANNERLORD WATCHDOG // SENTINEL";
-                }
-                catch { }
             }
         }
     }

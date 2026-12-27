@@ -14,7 +14,8 @@ public static class HtmlReportGenerator
     public static string Generate(CrashReportDto report, string outputDir)
     {
         Directory.CreateDirectory(outputDir);
-        var filename = $"crash_report_{report.Timestamp:yyyyMMdd_HHmmss}_{report.Id.Substring(0, Math.Min(8, report.Id.Length))}.html";
+        var safeId = JsonReportGenerator.SanitizeIdSegment(report.Id, 8);
+        var filename = $"crash_report_{report.Timestamp:yyyyMMdd_HHmmss}_{safeId}.html";
         var fullPath = Path.Combine(outputDir, filename);
 
         var html = BuildHtml(report);
@@ -31,6 +32,10 @@ public static class HtmlReportGenerator
         var ramMb = report.MemoryUsedBytes / 1024 / 1024;
         var hasCulprit = !string.IsNullOrEmpty(report.CulpritModId);
         var culpritTitle = report.CulpritModName ?? report.CulpritModId ?? "Unidentified / Core engine";
+        var displayId = JsonReportGenerator.SanitizeIdSegment(report.Id, 12);
+        var activeModsList = report.ActiveMods ?? new List<ModInfoDto>();
+        var patchesList = report.OffendingMethodPatches ?? new List<HarmonyPatchDto>();
+        var recentLogsList = report.RecentLogs ?? new List<LogMessageDto>();
 
         // Build 20-segment calibrated confidence bar
         var segSb = new StringBuilder();
@@ -44,7 +49,8 @@ public static class HtmlReportGenerator
         }
 
         // Classify, deduplicate user mods by Id (a single mod like Harmony/ButterLib ships multiple DLLs), and sort: Culprit -> User Mods -> Official
-        var classified = report.ActiveMods
+        var classified = activeModsList
+            .Where(m => m != null)
             .Select(m =>
             {
                 bool isCulprit = hasCulprit &&
@@ -57,28 +63,24 @@ public static class HtmlReportGenerator
 
         var dedupedUserMods = classified
             .Where(x => !x.IsOfficial)
-            .GroupBy(x => x.Mod.Id, StringComparer.OrdinalIgnoreCase)
+            .GroupBy(x => x.Mod.Id ?? x.Mod.Name ?? string.Empty, StringComparer.OrdinalIgnoreCase)
             .Select(g =>
             {
                 var primary = g.FirstOrDefault(x => x.IsCulprit);
                 if (primary.Mod == null) primary = g.First();
                 int dllCount = g.Count();
-                var merged = new ModInfoDto
-                {
-                    Id = primary.Mod.Id,
-                    Name = primary.Mod.Name,
-                    Version = primary.Mod.Version,
-                    IsOfficial = false,
-                    AssemblyPath = dllCount > 1
-                        ? $"{ShortenPath(primary.Mod.AssemblyPath)} (+{dllCount - 1} DLLs)"
-                        : primary.Mod.AssemblyPath
-                };
-                return (Mod: merged, IsCulprit: g.Any(x => x.IsCulprit), IsOfficial: false, Rank: g.Any(x => x.IsCulprit) ? 0 : 1);
+                string fullTooltipPath = dllCount > 1
+                    ? string.Join("\n", g.Select(x => x.Mod.AssemblyPath).Where(p => !string.IsNullOrEmpty(p)).Distinct(StringComparer.OrdinalIgnoreCase))
+                    : (primary.Mod.AssemblyPath ?? string.Empty);
+                string displayPath = dllCount > 1
+                    ? $"{ShortenPath(primary.Mod.AssemblyPath)} (+{dllCount - 1} DLLs)"
+                    : ShortenPath(primary.Mod.AssemblyPath);
+                return (Mod: primary.Mod, DisplayPath: displayPath, FullPath: fullTooltipPath, IsCulprit: g.Any(x => x.IsCulprit), IsOfficial: false, Rank: g.Any(x => x.IsCulprit) ? 0 : 1);
             });
 
         var officialMods = classified
             .Where(x => x.IsOfficial)
-            .Select(x => (Mod: x.Mod, IsCulprit: x.IsCulprit, IsOfficial: true, Rank: 2));
+            .Select(x => (Mod: x.Mod, DisplayPath: ShortenPath(x.Mod.AssemblyPath), FullPath: x.Mod.AssemblyPath ?? string.Empty, IsCulprit: x.IsCulprit, IsOfficial: true, Rank: 2));
 
         var sortedMods = dedupedUserMods
             .Concat(officialMods)
@@ -92,17 +94,17 @@ public static class HtmlReportGenerator
         // Parse stack trace into structured frames
         var parsedFramesHtml = BuildParsedStackHtml(report.StackTrace, report.CulpritModId, report.CulpritModName);
 
-        // Build Discord/Nexus markdown summary
-        var discordMd = $"**Bannerlord Watchdog — Crash Report**\\n" +
-                        $"- **Culprit:** `{culpritTitle}` ({confidencePercent}% confidence)\\n" +
-                        $"- **Exception:** `{report.ExceptionType}`\\n" +
-                        $"- **Message:** {report.Message}\\n" +
-                        $"- **Phase:** `{report.PhaseAtCrash}` | **Game:** `{report.GameVersion ?? "PC"}` | **Memory:** `{ramMb} MB`\\n" +
+        // Build Discord/Nexus markdown summary with real newlines
+        var discordMd = $"**Bannerlord Watchdog — Crash Report**\n" +
+                        $"- **Culprit:** `{culpritTitle}` ({confidencePercent}% confidence)\n" +
+                        $"- **Exception:** `{report.ExceptionType}`\n" +
+                        $"- **Message:** {report.Message}\n" +
+                        $"- **Phase:** `{report.PhaseAtCrash}` | **Game:** `{report.GameVersion ?? "PC"}` | **Memory:** `{ramMb} MB`\n" +
                         $"- **Reason:** {report.CulpritReason ?? explanation}";
 
         // Build Harmony rows
         string harmonyContent;
-        if (report.OffendingMethodPatches.Count == 0)
+        if (patchesList.Count == 0)
         {
             harmonyContent = @"
                 <div class=""empty-state"">
@@ -112,7 +114,7 @@ public static class HtmlReportGenerator
         }
         else
         {
-            var rows = string.Join("\n", report.OffendingMethodPatches.Select(p =>
+            var rows = string.Join("\n", patchesList.Select(p =>
             {
                 var kindCls = p.Kind == PatchKind.Transpiler ? "tag-danger" : "tag-neutral";
                 return $@"<tr>
@@ -160,19 +162,19 @@ public static class HtmlReportGenerator
                 <td class=""cell-mono cell-secondary"">{WebUtility.HtmlEncode(m.Id)}</td>
                 <td class=""cell-mono cell-num"">{WebUtility.HtmlEncode(m.Version)}</td>
                 <td>{badge}</td>
-                <td class=""cell-path"" title=""{WebUtility.HtmlEncode(m.AssemblyPath ?? "")}"">{WebUtility.HtmlEncode(ShortenPath(m.AssemblyPath))}</td>
+                <td class=""cell-path"" title=""{WebUtility.HtmlEncode(item.FullPath)}"">{WebUtility.HtmlEncode(item.DisplayPath)}</td>
             </tr>";
         }));
 
         // Build Tail Logs rows
         string logsHtml;
-        if (report.RecentLogs.Count == 0)
+        if (recentLogsList.Count == 0)
         {
             logsHtml = @"<div class=""empty-state""><p class=""empty-title"">No tail logs recorded</p><p class=""empty-desc"">No engine or asset loader messages were buffered prior to termination.</p></div>";
         }
         else
         {
-            var logRows = string.Join("\n", report.RecentLogs.Select(l =>
+            var logRows = string.Join("\n", recentLogsList.Select(l =>
             {
                 string lvlCls = l.Level >= LogLevel.Error ? "log-error" : (l.Level == LogLevel.Warning ? "log-warn" : (l.Level <= LogLevel.Debug ? "log-debug" : "log-info"));
                 string lvlName = l.Level.ToString().ToLowerInvariant();
@@ -969,7 +971,7 @@ public static class HtmlReportGenerator
                     <span class=""meta-sep"">/</span>
                     <span>Game {WebUtility.HtmlEncode(report.GameVersion ?? "PC")}</span>
                     <span class=""meta-sep"">/</span>
-                    <span>ID {WebUtility.HtmlEncode(report.Id.Substring(0, Math.Min(12, report.Id.Length)))}</span>
+                    <span>ID {WebUtility.HtmlEncode(displayId)}</span>
                 </div>
             </div>
             <div class=""actions"">
@@ -1033,7 +1035,7 @@ public static class HtmlReportGenerator
                     </div>
                     <div class=""rail-item"">
                         <span class=""stat-label"">Harmony patches</span>
-                        <span class=""rail-val"">{report.OffendingMethodPatches.Count}</span>
+                        <span class=""rail-val"">{patchesList.Count}</span>
                     </div>
                 </div>
             </aside>
@@ -1045,13 +1047,13 @@ public static class HtmlReportGenerator
                     Call stack
                 </button>
                 <button class=""tab-btn"" onclick=""openTab(event, 'tab-harmony')"">
-                    Harmony patches <span class=""tab-count"">{report.OffendingMethodPatches.Count}</span>
+                    Harmony patches <span class=""tab-count"">{patchesList.Count}</span>
                 </button>
                 <button class=""tab-btn"" onclick=""openTab(event, 'tab-mods')"">
-                    Loaded modules <span class=""tab-count"">{userModCount} mods / {report.ActiveMods.Count}</span>
+                    Loaded modules <span class=""tab-count"">{userModCount} mods / {sortedMods.Count}</span>
                 </button>
                 <button class=""tab-btn"" onclick=""openTab(event, 'tab-logs')"">
-                    Engine logs <span class=""tab-count"">{report.RecentLogs.Count}</span>
+                    Engine logs <span class=""tab-count"">{recentLogsList.Count}</span>
                 </button>
             </div>
             <div class=""meta-line"">
@@ -1184,23 +1186,42 @@ public static class HtmlReportGenerator
             }});
         }}
 
-        function copyStack(btn) {{
+        function copyText(text, btn) {{
             const label = btn.querySelector('span');
-            navigator.clipboard.writeText(document.getElementById('stack-code').innerText).then(() => {{
+            const flash = () => {{
                 const orig = label.innerText;
                 label.innerText = 'Copied';
                 setTimeout(() => label.innerText = orig, 1400);
-            }});
+            }};
+            if (navigator.clipboard && navigator.clipboard.writeText) {{
+                navigator.clipboard.writeText(text).then(flash).catch(() => fallbackCopy(text, flash));
+            }} else {{
+                fallbackCopy(text, flash);
+            }}
+        }}
+
+        function fallbackCopy(text, onDone) {{
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.focus();
+            ta.select();
+            try {{
+                document.execCommand('copy');
+                onDone();
+            }} finally {{
+                document.body.removeChild(ta);
+            }}
+        }}
+
+        function copyStack(btn) {{
+            copyText(document.getElementById('stack-code').innerText, btn);
         }}
 
         function copyDiscordSummary(btn) {{
-            const label = btn.querySelector('span');
-            const raw = document.getElementById('discord-md').value.replace(/\\n/g, '\n');
-            navigator.clipboard.writeText(raw).then(() => {{
-                const orig = label.innerText;
-                label.innerText = 'Copied';
-                setTimeout(() => label.innerText = orig, 1400);
-            }});
+            copyText(document.getElementById('discord-md').value, btn);
         }}
 
         document.addEventListener('keydown', e => {{
@@ -1236,8 +1257,7 @@ public static class HtmlReportGenerator
 
         foreach (var line in lines)
         {
-            bool isAtFrame = line.StartsWith("at ", StringComparison.OrdinalIgnoreCase);
-            string displayLine = isAtFrame ? line.Substring(3) : line;
+            bool isAtFrame = TryStripStackFramePrefix(line, out string displayLine);
 
             bool isCulprit = !string.IsNullOrEmpty(culpritId) &&
                              displayLine.IndexOf(culpritId!, StringComparison.OrdinalIgnoreCase) >= 0;
@@ -1281,6 +1301,32 @@ public static class HtmlReportGenerator
         return sb.ToString();
     }
 
+    private static readonly string[] LocalizedFramePrefixes =
+    {
+        "at ",
+        "в ",
+        "bei ",
+        "à ",
+        "en ",
+        "in ",
+        "em "
+    };
+
+    private static bool TryStripStackFramePrefix(string line, out string frameBody)
+    {
+        foreach (var prefix in LocalizedFramePrefixes)
+        {
+            if (line.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && line.Length > prefix.Length)
+            {
+                frameBody = line.Substring(prefix.Length);
+                return true;
+            }
+        }
+
+        frameBody = line;
+        return false;
+    }
+
     private static bool IsRuntimeFallback(ModInfoDto m)
     {
         if (string.Equals(m.Name, "System", StringComparison.OrdinalIgnoreCase) ||
@@ -1300,16 +1346,17 @@ public static class HtmlReportGenerator
 
         if (!string.IsNullOrEmpty(m.AssemblyPath))
         {
-            if (m.AssemblyPath!.IndexOf(@"\Windows\Microsoft.NET\", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                m.AssemblyPath.IndexOf(@"\Microsoft.Net\assembly\", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                m.AssemblyPath.IndexOf(@"\Mount & Blade II Bannerlord\bin\", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                m.AssemblyPath.IndexOf(@"\Modules\Native\", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                m.AssemblyPath.IndexOf(@"\Modules\SandBox\", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                m.AssemblyPath.IndexOf(@"\Modules\SandBoxCore\", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                m.AssemblyPath.IndexOf(@"\Modules\StoryMode\", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                m.AssemblyPath.IndexOf(@"\Modules\CustomBattle\", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                m.AssemblyPath.IndexOf(@"\Modules\BirthAndDeath\", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                m.AssemblyPath.IndexOf(@"\Modules\NavalDLC\", StringComparison.OrdinalIgnoreCase) >= 0)
+            var normalized = m.AssemblyPath!.Replace('/', '\\');
+            if (normalized.IndexOf(@"\Windows\Microsoft.NET\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalized.IndexOf(@"\Microsoft.Net\assembly\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalized.IndexOf(@"\Mount & Blade II Bannerlord\bin\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalized.IndexOf(@"\Modules\Native\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalized.IndexOf(@"\Modules\SandBox\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalized.IndexOf(@"\Modules\SandBoxCore\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalized.IndexOf(@"\Modules\StoryMode\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalized.IndexOf(@"\Modules\CustomBattle\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalized.IndexOf(@"\Modules\BirthAndDeath\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                normalized.IndexOf(@"\Modules\NavalDLC\", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return true;
             }
@@ -1321,17 +1368,17 @@ public static class HtmlReportGenerator
     private static string ShortenPath(string? path)
     {
         if (string.IsNullOrEmpty(path)) return "—";
-        var p = path!;
+        var p = path!.Replace('/', '\\');
         int idx = p.IndexOf(@"\Modules\", StringComparison.OrdinalIgnoreCase);
-        if (idx >= 0) return p.Substring(idx + 1);
+        if (idx >= 0) return path!.Substring(idx + 1);
         idx = p.IndexOf(@"\workshop\content\261550\", StringComparison.OrdinalIgnoreCase);
-        if (idx >= 0) return "Workshop\\" + p.Substring(idx + 25);
+        if (idx >= 0) return "Workshop\\" + path!.Substring(idx + 25);
         idx = p.IndexOf(@"\bin\Win64_Shipping_Client\", StringComparison.OrdinalIgnoreCase);
-        if (idx >= 0) return p.Substring(idx + 1);
+        if (idx >= 0) return path!.Substring(idx + 1);
         idx = p.IndexOf(@"\Microsoft.NET\", StringComparison.OrdinalIgnoreCase);
-        if (idx >= 0) return ".NET\\" + Path.GetFileName(p);
+        if (idx >= 0) return ".NET\\" + Path.GetFileName(path);
         idx = p.IndexOf(@"\Microsoft.Net\assembly\", StringComparison.OrdinalIgnoreCase);
-        if (idx >= 0) return "GAC\\" + Path.GetFileName(p);
-        return p;
+        if (idx >= 0) return "GAC\\" + Path.GetFileName(path);
+        return path!;
     }
 }

@@ -107,6 +107,9 @@ public class WatchdogSubModule : MBSubModuleBase
 
         _logHook?.Uninstall();
         _exceptionHandler?.Unregister();
+        _pipeClient?.Dispose();
+        _pipeClient = null;
+        _initialized = false;
         base.OnSubModuleUnloaded();
     }
 }

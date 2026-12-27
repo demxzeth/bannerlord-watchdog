@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Runtime.Versioning;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
@@ -14,12 +16,17 @@ public class GameInstallationInfo
     public string ExePath { get; set; } = string.Empty;
     public string ModulesDir { get; set; } = string.Empty;
     public string? LauncherDataPath { get; set; }
+    public string? EngineLogsDir { get; set; }
+    public string? ProtonCompatDataDir { get; set; }
+    public bool IsProton => !string.IsNullOrEmpty(ProtonCompatDataDir);
     public bool HasBlse { get; set; }
     public string? BlseExePath { get; set; }
 }
 
 public static class BannerlordDetector
 {
+    private const string BannerlordSteamAppId = "261550";
+
     public static GameInstallationInfo? DetectGame(string? explicitPath = null)
     {
         string? root = null;
@@ -53,7 +60,7 @@ public static class BannerlordDetector
         }
 
         // 5. Windows Uninstall Registry (Steam App 261550, GOG, TaleWorlds)
-        if (root == null)
+        if (root == null && OperatingSystem.IsWindows())
         {
             root = DetectFromRegistry();
         }
@@ -64,7 +71,7 @@ public static class BannerlordDetector
             root = DetectFromCurrentFolder();
         }
 
-        // 7. Dynamic scan across all fixed drives on the user's PC
+        // 7. Dynamic scan across fixed/removable drives (Windows drives & Steam Deck SD cards)
         if (root == null)
         {
             root = DetectFromAllDrives();
@@ -84,11 +91,57 @@ public static class BannerlordDetector
 
         var blsePath = Path.Combine(binDir, "BLSE.Launcher.exe");
         var hasBlse = File.Exists(blsePath);
-
         var modulesDir = Path.Combine(root, "Modules");
 
-        var myDocs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-        var launcherData = Path.Combine(myDocs, "Mount and Blade II Bannerlord", "Configs", "LauncherData.xml");
+        string? protonCompatData = null;
+        string? launcherData = null;
+        string? engineLogsDir = null;
+
+        if (OperatingSystem.IsWindows())
+        {
+            var myDocs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            var candidateLauncher = Path.Combine(myDocs, "Mount and Blade II Bannerlord", "Configs", "LauncherData.xml");
+            if (File.Exists(candidateLauncher))
+            {
+                launcherData = candidateLauncher;
+            }
+
+            var candidateLogs = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "Mount and Blade II Bannerlord",
+                "logs");
+            if (Directory.Exists(candidateLogs))
+            {
+                engineLogsDir = candidateLogs;
+            }
+        }
+        else
+        {
+            // SteamOS / Linux: locate Proton prefix for Bannerlord (AppID 261550)
+            protonCompatData = DetectProtonCompatDataDir(root);
+            if (!string.IsNullOrEmpty(protonCompatData))
+            {
+                var pfxDriveC = Path.Combine(protonCompatData, "pfx", "drive_c");
+                var candidateLauncher = Path.Combine(
+                    pfxDriveC,
+                    "users",
+                    "steamuser",
+                    "Documents",
+                    "Mount and Blade II Bannerlord",
+                    "Configs",
+                    "LauncherData.xml");
+                if (File.Exists(candidateLauncher))
+                {
+                    launcherData = candidateLauncher;
+                }
+
+                var candidateLogs = Path.Combine(pfxDriveC, "ProgramData", "Mount and Blade II Bannerlord", "logs");
+                if (Directory.Exists(candidateLogs))
+                {
+                    engineLogsDir = candidateLogs;
+                }
+            }
+        }
 
         return new GameInstallationInfo
         {
@@ -96,10 +149,28 @@ public static class BannerlordDetector
             BinDir = binDir,
             ExePath = exePath,
             ModulesDir = modulesDir,
-            LauncherDataPath = File.Exists(launcherData) ? launcherData : null,
+            LauncherDataPath = launcherData,
+            EngineLogsDir = engineLogsDir,
+            ProtonCompatDataDir = protonCompatData,
             HasBlse = hasBlse,
             BlseExePath = hasBlse ? blsePath : null
         };
+    }
+
+    public static bool IsSteamOs()
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        try
+        {
+            if (File.Exists("/etc/os-release"))
+            {
+                var content = File.ReadAllText("/etc/os-release");
+                return content.IndexOf("ID=steamos", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                       content.IndexOf("SteamOS", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+        }
+        catch { }
+        return false;
     }
 
     private static bool IsValidGameDir(string dir)
@@ -126,18 +197,27 @@ public static class BannerlordDetector
             try
             {
                 var procs = Process.GetProcessesByName(name);
-                if (procs.Length > 0)
+                try
                 {
-                    var mainModule = procs[0].MainModule;
-                    if (mainModule != null && !string.IsNullOrEmpty(mainModule.FileName))
+                    if (procs.Length > 0)
                     {
-                        var dir = Path.GetDirectoryName(mainModule.FileName);
-                        if (!string.IsNullOrEmpty(dir))
+                        var mainModule = procs[0].MainModule;
+                        if (mainModule != null && !string.IsNullOrEmpty(mainModule.FileName))
                         {
-                            // Typically: <GameRoot>\bin\Win64_Shipping_Client
-                            var candidate = Path.GetFullPath(Path.Combine(dir, @"..\.."));
-                            if (IsValidGameDir(candidate)) return candidate;
+                            var dir = Path.GetDirectoryName(mainModule.FileName);
+                            if (!string.IsNullOrEmpty(dir))
+                            {
+                                var candidate = Path.GetFullPath(Path.Combine(dir, "..", ".."));
+                                if (IsValidGameDir(candidate)) return candidate;
+                            }
                         }
+                    }
+                }
+                finally
+                {
+                    foreach (var p in procs)
+                    {
+                        try { p.Dispose(); } catch { }
                     }
                 }
             }
@@ -147,55 +227,114 @@ public static class BannerlordDetector
         return null;
     }
 
-    private static string? DetectFromSteamLibraries()
+    private static List<string> GetSteamLibraryRoots()
     {
-        try
+        var libraries = new List<string>();
+        var steamRoots = new List<string>();
+
+        if (OperatingSystem.IsWindows())
         {
-            string? steamPath = null;
-            using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam"))
+            var regPath = GetWindowsSteamPath();
+            if (!string.IsNullOrEmpty(regPath)) steamRoots.Add(regPath);
+        }
+        else
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(home))
             {
-                steamPath = key?.GetValue("SteamPath")?.ToString();
+                steamRoots.Add(Path.Combine(home, ".steam", "steam"));
+                steamRoots.Add(Path.Combine(home, ".local", "share", "Steam"));
+                // Flatpak Steam (common on Linux desktops / some SteamOS setups)
+                steamRoots.Add(Path.Combine(home, ".var", "app", "com.valvesoftware.Steam", ".local", "share", "Steam"));
             }
 
-            if (string.IsNullOrEmpty(steamPath))
+            // Steam Deck MicroSD card standard mount points
+            AddIfDirExists(libraries, "/run/media/mmcblk0p1");
+            try
             {
-                using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WOW6432Node\Valve\Steam") ??
-                                Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Valve\Steam");
-                steamPath = key?.GetValue("InstallPath")?.ToString();
+                const string runMedia = "/run/media";
+                if (Directory.Exists(runMedia))
+                {
+                    foreach (var userDir in Directory.GetDirectories(runMedia))
+                    {
+                        AddIfDirExists(libraries, userDir);
+                        foreach (var subDir in Directory.GetDirectories(userDir))
+                        {
+                            AddIfDirExists(libraries, subDir);
+                        }
+                    }
+                }
             }
+            catch { }
+        }
 
-            if (string.IsNullOrEmpty(steamPath) || !Directory.Exists(steamPath))
-            {
-                return null;
-            }
+        foreach (var steamPath in steamRoots)
+        {
+            if (string.IsNullOrEmpty(steamPath) || !Directory.Exists(steamPath)) continue;
+            AddUniquePath(libraries, steamPath);
 
-            var libraries = new List<string> { steamPath };
-
-            // Parse libraryfolders.vdf for any external libraries on other drives
             var vdfPath = Path.Combine(steamPath, "steamapps", "libraryfolders.vdf");
-            if (File.Exists(vdfPath))
+            if (!File.Exists(vdfPath)) continue;
+
+            try
             {
                 var text = File.ReadAllText(vdfPath);
                 var matches = Regex.Matches(text, @"""path""\s+""([^""]+)""", RegexOptions.IgnoreCase);
                 foreach (Match match in matches)
                 {
-                    if (match.Groups.Count > 1)
+                    if (match.Groups.Count <= 1) continue;
+                    var rawPath = match.Groups[1].Value.Replace(@"\\", @"\");
+                    if (!OperatingSystem.IsWindows())
                     {
-                        var rawPath = match.Groups[1].Value.Replace(@"\\", @"\");
-                        if (Directory.Exists(rawPath) && !libraries.Contains(rawPath))
-                        {
-                            libraries.Add(rawPath);
-                        }
+                        rawPath = rawPath.Replace('\\', '/');
                     }
+                    AddIfDirExists(libraries, rawPath);
                 }
             }
+            catch { }
+        }
 
-            foreach (var lib in libraries)
+        return libraries;
+    }
+
+    private static void AddIfDirExists(List<string> list, string path)
+    {
+        try
+        {
+            if (!string.IsNullOrEmpty(path) && Directory.Exists(path))
+            {
+                AddUniquePath(list, path);
+            }
+        }
+        catch { }
+    }
+
+    private static void AddUniquePath(List<string> list, string path)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!list.Any(existing => string.Equals(existing, path, comparison)))
+        {
+            list.Add(path);
+        }
+    }
+
+    private static string? DetectFromSteamLibraries()
+    {
+        try
+        {
+            foreach (var lib in GetSteamLibraryRoots())
             {
                 var candidate = Path.Combine(lib, "steamapps", "common", "Mount & Blade II Bannerlord");
                 if (IsValidGameDir(candidate))
                 {
                     return candidate;
+                }
+
+                // Some SteamOS SD cards mount directly at steamapps parent
+                var directCandidate = Path.Combine(lib, "common", "Mount & Blade II Bannerlord");
+                if (IsValidGameDir(directCandidate))
+                {
+                    return directCandidate;
                 }
             }
         }
@@ -204,13 +343,67 @@ public static class BannerlordDetector
         return null;
     }
 
+    private static string? DetectProtonCompatDataDir(string gameRoot)
+    {
+        // Check explicit Steam override env vars first
+        var envCompat = Environment.GetEnvironmentVariable("STEAM_COMPAT_DATA_PATH");
+        if (!string.IsNullOrEmpty(envCompat) && Directory.Exists(Path.Combine(envCompat, "pfx")))
+        {
+            return envCompat;
+        }
+
+        // 1. Check compatdata relative to the game's own Steam library (<lib>/steamapps/common/<game> -> ../../compatdata/261550)
+        try
+        {
+            var localCompat = Path.GetFullPath(Path.Combine(gameRoot, "..", "..", "compatdata", BannerlordSteamAppId));
+            if (Directory.Exists(Path.Combine(localCompat, "pfx")))
+            {
+                return localCompat;
+            }
+        }
+        catch { }
+
+        // 2. Fallback: search all known Steam libraries (Steam often keeps compatdata on internal NVMe even when game is on SD card)
+        foreach (var lib in GetSteamLibraryRoots())
+        {
+            var candidate = Path.Combine(lib, "steamapps", "compatdata", BannerlordSteamAppId);
+            if (Directory.Exists(Path.Combine(candidate, "pfx")))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static string? GetWindowsSteamPath()
+    {
+        try
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam"))
+            {
+                var steamPath = key?.GetValue("SteamPath")?.ToString();
+                if (!string.IsNullOrEmpty(steamPath)) return steamPath;
+            }
+
+            using var lmKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WOW6432Node\Valve\Steam") ??
+                              Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Valve\Steam");
+            return lmKey?.GetValue("InstallPath")?.ToString();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
     private static string? DetectFromRegistry()
     {
-        // 1. Direct Steam App ID 261550
         var steamAppKeys = new[]
         {
-            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 261550",
-            @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 261550"
+            $@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App {BannerlordSteamAppId}",
+            $@"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Steam App {BannerlordSteamAppId}"
         };
 
         foreach (var subKeyPath in steamAppKeys)
@@ -224,7 +417,6 @@ public static class BannerlordDetector
             catch { }
         }
 
-        // 2. GOG Galaxy (ID 1703662253)
         try
         {
             using var gogKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WOW6432Node\GOG.com\Games\1703662253") ??
@@ -234,7 +426,6 @@ public static class BannerlordDetector
         }
         catch { }
 
-        // 3. Iterate Uninstall registry for DisplayName
         var hives = new[] { Registry.LocalMachine, Registry.CurrentUser };
         var uninstallPaths = new[]
         {
@@ -279,7 +470,7 @@ public static class BannerlordDetector
             var parent = Path.GetFullPath(Path.Combine(cur, ".."));
             if (IsValidGameDir(parent)) return parent;
 
-            var grandParent = Path.GetFullPath(Path.Combine(cur, @"..\.."));
+            var grandParent = Path.GetFullPath(Path.Combine(cur, "..", ".."));
             if (IsValidGameDir(grandParent)) return grandParent;
         }
         catch { }

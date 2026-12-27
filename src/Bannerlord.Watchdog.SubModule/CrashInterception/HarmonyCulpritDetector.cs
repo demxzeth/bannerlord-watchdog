@@ -8,50 +8,62 @@ namespace Bannerlord.Watchdog.SubModule.CrashInterception;
 
 public static class HarmonyCulpritDetector
 {
+    private static readonly object InitLock = new();
     private static MethodInfo? _getPatchInfoMethod;
     private static MethodInfo? _getOriginalMethod;
-    private static bool _initialized;
 
     private static void EnsureInitialized()
     {
-        if (_initialized) return;
-        _initialized = true;
+        if (_getPatchInfoMethod != null) return;
 
-        try
+        lock (InitLock)
         {
-            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            if (_getPatchInfoMethod != null) return;
+
+            try
             {
-                if (asm.GetName().Name?.IndexOf("Harmony", StringComparison.OrdinalIgnoreCase) >= 0)
+                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
                 {
-                    var harmonyType = asm.GetType("HarmonyLib.Harmony");
-                    if (harmonyType != null)
+                    if (asm.GetName().Name?.IndexOf("Harmony", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        _getPatchInfoMethod = harmonyType.GetMethod(
-                            "GetPatchInfo",
-                            BindingFlags.Public | BindingFlags.Static,
-                            null,
-                            new[] { typeof(MethodBase) },
-                            null);
-                        _getOriginalMethod = harmonyType.GetMethod(
-                            "GetOriginalMethod",
-                            BindingFlags.Public | BindingFlags.Static,
-                            null,
-                            new[] { typeof(MethodInfo) },
-                            null);
-                        if (_getPatchInfoMethod != null) break;
+                        var harmonyType = asm.GetType("HarmonyLib.Harmony");
+                        if (harmonyType != null)
+                        {
+                            _getPatchInfoMethod = harmonyType.GetMethod(
+                                "GetPatchInfo",
+                                BindingFlags.Public | BindingFlags.Static,
+                                null,
+                                new[] { typeof(MethodBase) },
+                                null);
+                            _getOriginalMethod = harmonyType.GetMethod(
+                                "GetOriginalMethod",
+                                BindingFlags.Public | BindingFlags.Static,
+                                null,
+                                new[] { typeof(MethodInfo) },
+                                null);
+                            if (_getPatchInfoMethod != null) break;
+                        }
                     }
                 }
             }
-        }
-        catch
-        {
-            // Harmony not available or reflection failed
+            catch
+            {
+                // Harmony not yet loaded or reflection failed; allow retry on next call
+            }
         }
     }
 
     public static List<HarmonyPatchDto> GetPatchesForMethod(MethodBase method)
     {
-        var result = new List<HarmonyPatchDto>();
+        var details = GetPatchDetailsForMethod(method);
+        var result = new List<HarmonyPatchDto>(details.Count);
+        foreach (var d in details) result.Add(d.Patch);
+        return result;
+    }
+
+    public static List<(HarmonyPatchDto Patch, string? AssemblyLocation)> GetPatchDetailsForMethod(MethodBase method)
+    {
+        var result = new List<(HarmonyPatchDto Patch, string? AssemblyLocation)>();
         if (method == null) return result;
 
         EnsureInitialized();
@@ -101,7 +113,7 @@ public static class HarmonyCulpritDetector
         string memberName,
         PatchKind kind,
         MethodBase originalMethod,
-        List<HarmonyPatchDto> result)
+        List<(HarmonyPatchDto Patch, string? AssemblyLocation)> result)
     {
         var patchesCollection = GetMemberValue(patchInfo, patchInfoType, memberName) as IEnumerable;
         if (patchesCollection == null) return;
@@ -122,8 +134,15 @@ public static class HarmonyCulpritDetector
             var index = TryToInt(indexObj);
 
             var patchMethod = GetMemberValue(p, pType, "PatchMethod", "patch", "method") as MethodInfo;
+            string? asmLoc = null;
+            try
+            {
+                var patchAsm = patchMethod?.DeclaringType?.Assembly;
+                if (patchAsm != null && !patchAsm.IsDynamic) asmLoc = patchAsm.Location;
+            }
+            catch { }
 
-            result.Add(new HarmonyPatchDto
+            result.Add((new HarmonyPatchDto
             {
                 Kind = kind,
                 OwnerMod = owner,
@@ -131,7 +150,7 @@ public static class HarmonyCulpritDetector
                 MethodName = patchMethod?.Name ?? originalMethod.Name,
                 Priority = priority,
                 Index = index
-            });
+            }, asmLoc));
         }
     }
 

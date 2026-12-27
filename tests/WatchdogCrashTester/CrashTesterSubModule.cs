@@ -224,7 +224,10 @@ public class CrashTesterSubModule : MBSubModuleBase
                 if (harmonyInstance != null && patchMethod != null && harmonyMethodType != null && target != null && prefix != null)
                 {
                     var hmPrefix = Activator.CreateInstance(harmonyMethodType, prefix);
-                    var args = new object?[] { target, hmPrefix, null, null, null };
+                    var paramCount = patchMethod.GetParameters().Length;
+                    var args = new object?[paramCount];
+                    if (paramCount > 0) args[0] = target;
+                    if (paramCount > 1) args[1] = hmPrefix;
                     patchMethod.Invoke(harmonyInstance, args);
 
                     var t = new Thread(() =>

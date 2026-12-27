@@ -50,11 +50,12 @@ public static class Program
             {
                 explicitPath = args[++i];
             }
-            else if (args[i].Equals("--help", StringComparison.OrdinalIgnoreCase) || args[i].Equals("-h", StringComparison.OrdinalIgnoreCase))
-            {
-                PrintHelp();
-                return;
-            }
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            var distro = BannerlordDetector.IsSteamOs() ? "SteamOS (Steam Deck / Proton)" : "Linux (Proton)";
+            ConsoleRenderer.PrintStatus($"Platform: {distro}", ConsoleColor.Cyan);
         }
 
         ConsoleRenderer.PrintStatus("Scanning for Mount & Blade II: Bannerlord installation...", ConsoleColor.Cyan);
@@ -64,13 +65,24 @@ public static class Program
         {
             ConsoleRenderer.PrintStatus("[ERROR] Could not automatically locate Bannerlord game directory.", ConsoleColor.Red);
             Console.WriteLine("Specify the path manually using: --path \"<path to game folder>\"");
-            Console.WriteLine("Press any key to exit...");
-            Console.ReadKey();
+            if (!Console.IsInputRedirected)
+            {
+                Console.WriteLine("Press any key to exit...");
+                Console.ReadKey();
+            }
             return;
         }
 
         ConsoleRenderer.PrintStatus($"Found game: {gameInfo.RootDir}", ConsoleColor.Green);
         ConsoleRenderer.PrintStatus($"Executable: {Path.GetFileName(gameInfo.ExePath)}", ConsoleColor.Green);
+        if (gameInfo.IsProton)
+        {
+            ConsoleRenderer.PrintStatus($"Proton prefix: {gameInfo.ProtonCompatDataDir}", ConsoleColor.Cyan);
+            if (!OperatingSystem.IsWindows())
+            {
+                ConsoleRenderer.PrintStatus("[NOTE] On SteamOS/Linux, live in-game Named Pipe IPC requires running BannerlordWatchdog.exe inside the same Proton prefix (see scripts/run-steamos.sh).", ConsoleColor.Yellow);
+            }
+        }
         if (gameInfo.HasBlse)
         {
             ConsoleRenderer.PrintStatus($"BLSE detected: {gameInfo.BlseExePath}", ConsoleColor.Magenta);
@@ -88,7 +100,7 @@ public static class Program
         using var pipeServer = new NamedPipeLogServer();
         pipeServer.Start();
 
-        var watchdog = new ProcessWatchdog(gameInfo, pipeServer);
+        using var watchdog = new ProcessWatchdog(gameInfo, pipeServer);
 
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (s, e) =>
@@ -121,7 +133,7 @@ public static class Program
             var sourceDirs = new[]
             {
                 Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ModulePackage"),
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\..\..\..\Bannerlord.Watchdog.SubModule\bin\Debug\netstandard2.0"),
+                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "Bannerlord.Watchdog.SubModule", "bin", "Debug", "netstandard2.0"),
                 Path.Combine(AppDomain.CurrentDomain.BaseDirectory)
             };
 
@@ -143,10 +155,20 @@ public static class Program
                     File.Copy(xmlSource, Path.Combine(targetDir, "SubModule.xml"), true);
                 }
 
-                foreach (var file in Directory.GetFiles(foundDir, "*.dll"))
+                var allowedDlls = new[]
                 {
-                    var dest = Path.Combine(targetBinDir, Path.GetFileName(file));
-                    File.Copy(file, dest, true);
+                    "Bannerlord.Watchdog.SubModule.dll",
+                    "Bannerlord.Watchdog.Shared.dll"
+                };
+
+                foreach (var dllName in allowedDlls)
+                {
+                    var source = Path.Combine(foundDir, dllName);
+                    if (File.Exists(source))
+                    {
+                        var dest = Path.Combine(targetBinDir, dllName);
+                        File.Copy(source, dest, true);
+                    }
                 }
 
                 ConsoleRenderer.PrintStatus($"[OK] Module successfully deployed to: {targetDir}", ConsoleColor.Green);

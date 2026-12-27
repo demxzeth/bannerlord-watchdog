@@ -16,7 +16,7 @@ public class ModManager
     }
 
     /// <summary>
-    /// Disables the specified mod in LauncherData.xml.
+    /// Disables the specified mod in LauncherData.xml atomically with a one-time backup.
     /// Supports both real Bannerlord element-based XML (&lt;UserModData&gt;&lt;Id&gt;...&lt;/Id&gt;&lt;IsSelected&gt;false&lt;/IsSelected&gt;&lt;/UserModData&gt;)
     /// and legacy attribute-based format as fallback.
     /// </summary>
@@ -27,17 +27,16 @@ public class ModManager
             return false;
         }
 
-        // Resolve canonical SubModule Id if a DLL name was supplied
         var canonicalId = ResolveSubModuleId(modId) ?? modId;
 
         try
         {
-            var doc = XDocument.Load(_gameInfo.LauncherDataPath);
+            var targetPath = _gameInfo.LauncherDataPath;
+            var doc = XDocument.Load(targetPath);
             bool modified = false;
 
             foreach (var elem in doc.Descendants("UserModData"))
             {
-                // 1. Standard Bannerlord format: child elements <Id> and <IsSelected>
                 var idElem = elem.Element("Id");
                 if (idElem != null &&
                     (string.Equals(idElem.Value.Trim(), canonicalId, StringComparison.OrdinalIgnoreCase) ||
@@ -56,7 +55,6 @@ public class ModManager
                     continue;
                 }
 
-                // 2. Fallback: attribute-based format
                 var idAttr = elem.Attribute("Id");
                 if (idAttr != null &&
                     (string.Equals(idAttr.Value.Trim(), canonicalId, StringComparison.OrdinalIgnoreCase) ||
@@ -69,7 +67,15 @@ public class ModManager
 
             if (modified)
             {
-                doc.Save(_gameInfo.LauncherDataPath);
+                var backupPath = targetPath + ".watchdog.bak";
+                if (!File.Exists(backupPath))
+                {
+                    try { File.Copy(targetPath, backupPath, overwrite: false); } catch { }
+                }
+
+                var tmpPath = targetPath + ".tmp";
+                doc.Save(tmpPath);
+                File.Move(tmpPath, targetPath, overwrite: true);
                 return true;
             }
         }
@@ -103,15 +109,36 @@ public class ModManager
 
     public string? GetModDirectory(string modId)
     {
+        if (string.IsNullOrWhiteSpace(modId)) return null;
+
+        // Guard against path traversal or rooted paths arriving over IPC
+        bool safeFolderName = !Path.IsPathRooted(modId) &&
+                              modId.IndexOf("..", StringComparison.Ordinal) < 0 &&
+                              modId.IndexOfAny(new[] { '/', '\\', ':' }) < 0;
+
         foreach (var rootDir in GetSearchRoots())
         {
             if (!Directory.Exists(rootDir)) continue;
 
-            // 1. Direct folder match
-            var directPath = Path.Combine(rootDir, modId);
-            if (Directory.Exists(directPath) && File.Exists(Path.Combine(directPath, "SubModule.xml")))
+            // 1. Direct folder match (only for validated single-segment folder names inside rootDir)
+            if (safeFolderName)
             {
-                return directPath;
+                try
+                {
+                    var fullRoot = Path.GetFullPath(rootDir);
+                    if (!fullRoot.EndsWith(Path.DirectorySeparatorChar.ToString()))
+                        fullRoot += Path.DirectorySeparatorChar;
+
+                    var directPath = Path.GetFullPath(Path.Combine(rootDir, modId));
+                    var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                    if (directPath.StartsWith(fullRoot, comparison) &&
+                        Directory.Exists(directPath) &&
+                        File.Exists(Path.Combine(directPath, "SubModule.xml")))
+                    {
+                        return directPath;
+                    }
+                }
+                catch { }
             }
 
             // 2. Scan SubModule.xml inside each subfolder (covers Steam Workshop numeric folders too)
@@ -134,7 +161,6 @@ public class ModManager
                             return dir;
                         }
 
-                        // Match DLLName in SubModules (without .dll extension)
                         foreach (var dllElem in doc.Descendants("DLLName"))
                         {
                             var dllVal = dllElem.Attribute("value")?.Value;
@@ -165,14 +191,12 @@ public class ModManager
             yield return _gameInfo.ModulesDir;
         }
 
-        // Also check Steam Workshop folder for Bannerlord (AppId 261550)
-        // Typically: <SteamLibrary>\steamapps\common\Mount & Blade II Bannerlord -> ..\..\workshop\content\261550
         if (!string.IsNullOrEmpty(_gameInfo.RootDir))
         {
             string? workshopDir = null;
             try
             {
-                workshopDir = Path.GetFullPath(Path.Combine(_gameInfo.RootDir, @"..\..\workshop\content\261550"));
+                workshopDir = Path.GetFullPath(Path.Combine(_gameInfo.RootDir, "..", "..", "workshop", "content", "261550"));
             }
             catch { }
 
@@ -190,12 +214,24 @@ public class ModManager
         {
             try
             {
-                Process.Start(new ProcessStartInfo
+                if (OperatingSystem.IsWindows())
                 {
-                    FileName = "explorer.exe",
-                    Arguments = $"\"{dir}\"",
-                    UseShellExecute = true
-                });
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "explorer.exe",
+                        Arguments = $"\"{dir}\"",
+                        UseShellExecute = true
+                    });
+                }
+                else
+                {
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "xdg-open",
+                        ArgumentList = { dir },
+                        UseShellExecute = false
+                    });
+                }
                 return true;
             }
             catch { }

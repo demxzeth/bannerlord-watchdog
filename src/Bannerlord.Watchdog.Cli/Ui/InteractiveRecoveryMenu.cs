@@ -88,7 +88,14 @@ public static class InteractiveRecoveryMenu
             Console.Write("\n  Select action [0-5]: ");
             Console.ResetColor();
 
-            var key = Console.ReadLine()?.Trim();
+            var rawInput = Console.ReadLine();
+            if (rawInput == null)
+            {
+                Console.WriteLine("\n  [INFO] Input stream closed (EOF); exiting recovery menu.");
+                break;
+            }
+
+            var key = rawInput.Trim();
             switch (key)
             {
                 case "1":
@@ -100,7 +107,14 @@ public static class InteractiveRecoveryMenu
                         Console.ForegroundColor = ConsoleColor.White;
                         Console.Write($"  Confirm disabling [{report.CulpritModId}] in LauncherData.xml? [y/N]: ");
                         Console.ResetColor();
-                        var confirm = Console.ReadLine()?.Trim();
+                        var confirmRaw = Console.ReadLine();
+                        if (confirmRaw == null)
+                        {
+                            Console.WriteLine("\n  [CANCELLED] Input stream closed (EOF); LauncherData.xml left unchanged.");
+                            return;
+                        }
+
+                        var confirm = confirmRaw.Trim();
                         if (string.Equals(confirm, "y", StringComparison.OrdinalIgnoreCase) ||
                             string.Equals(confirm, "yes", StringComparison.OrdinalIgnoreCase))
                         {
@@ -152,13 +166,10 @@ public static class InteractiveRecoveryMenu
                 case "5":
                     try
                     {
-                        Process.Start(new ProcessStartInfo
-                        {
-                            FileName = "explorer.exe",
-                            Arguments = $"\"{Path.GetFullPath(outputDir)}\"",
-                            UseShellExecute = true
-                        });
-                        Console.WriteLine($"  [Reports] Opened reports folder: {Path.GetFullPath(outputDir)}");
+                        var fullOutputDir = Path.GetFullPath(outputDir);
+                        Directory.CreateDirectory(fullOutputDir);
+                        OpenWithSystemDefault(fullOutputDir, isFolder: true);
+                        Console.WriteLine($"  [Reports] Opened reports folder: {fullOutputDir}");
                     }
                     catch (Exception ex)
                     {
@@ -179,16 +190,44 @@ public static class InteractiveRecoveryMenu
     {
         try
         {
-            var fullPath = Path.GetFullPath(path);
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = fullPath,
-                UseShellExecute = true
-            });
+            OpenWithSystemDefault(Path.GetFullPath(path), isFolder: false);
         }
         catch (Exception ex)
         {
             Console.WriteLine($"  [Browser Error] {ex.Message}");
+        }
+    }
+
+    private static void OpenWithSystemDefault(string fullPath, bool isFolder)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            if (isFolder)
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = $"\"{fullPath}\"",
+                    UseShellExecute = true
+                });
+            }
+            else
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = fullPath,
+                    UseShellExecute = true
+                });
+            }
+        }
+        else
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "xdg-open",
+                ArgumentList = { fullPath },
+                UseShellExecute = false
+            });
         }
     }
 }

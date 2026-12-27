@@ -3,19 +3,29 @@ using System.IO;
 using System.IO.Pipes;
 using System.Text;
 using System.Threading;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Converters;
 using Newtonsoft.Json.Linq;
+using Newtonsoft.Json.Serialization;
 using Bannerlord.Watchdog.Shared.Models;
-using Bannerlord.Watchdog.Shared.Utils;
 
 namespace Bannerlord.Watchdog.Shared.Ipc;
 
 public class NamedPipeLogServer : IDisposable
 {
+    private static readonly JsonSerializer PayloadSerializer = JsonSerializer.Create(new JsonSerializerSettings
+    {
+        ContractResolver = new CamelCasePropertyNamesContractResolver(),
+        NullValueHandling = NullValueHandling.Ignore,
+        Converters = { new StringEnumConverter() }
+    });
+
     private readonly string _pipeName;
     private CancellationTokenSource? _cts;
     private Thread? _serverThread;
     private NamedPipeServerStream? _currentServerStream;
-    private bool _isDisposed;
+    private volatile bool _isDisposed;
+    private volatile bool _isConnected;
 
     public event Action<LogMessageDto>? LogReceived;
     public event Action<HeartbeatDto>? HeartbeatReceived;
@@ -24,7 +34,7 @@ public class NamedPipeLogServer : IDisposable
     public event Action? ClientDisconnected;
     public event Action<string>? StatusChanged;
 
-    public bool IsConnected { get; private set; }
+    public bool IsConnected => _isConnected;
 
     public NamedPipeLogServer(string pipeName = IpcConstants.PipeName)
     {
@@ -33,7 +43,7 @@ public class NamedPipeLogServer : IDisposable
 
     public void Start()
     {
-        if (_serverThread != null) return;
+        if (_serverThread != null || _isDisposed) return;
         _cts = new CancellationTokenSource();
         _serverThread = new Thread(ServerThreadMain)
         {
@@ -47,6 +57,7 @@ public class NamedPipeLogServer : IDisposable
     private void ServerThreadMain()
     {
         var token = _cts?.Token ?? CancellationToken.None;
+        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
         while (!token.IsCancellationRequested && !_isDisposed)
         {
@@ -58,39 +69,48 @@ public class NamedPipeLogServer : IDisposable
                     PipeDirection.InOut,
                     NamedPipeServerStream.MaxAllowedServerInstances,
                     PipeTransmissionMode.Byte,
-                    PipeOptions.None,
+                    PipeOptions.Asynchronous,
                     65536,
                     65536);
 
                 _currentServerStream = pipeServer;
-                pipeServer.WaitForConnection();
+                pipeServer.WaitForConnectionAsync(token).GetAwaiter().GetResult();
 
-                IsConnected = true;
+                _isConnected = true;
                 try { ClientConnected?.Invoke(); } catch { }
 
-                using (var reader = new StreamReader(pipeServer, Encoding.UTF8))
+                using (var reader = new StreamReader(pipeServer, utf8NoBom))
                 {
                     while (!token.IsCancellationRequested && pipeServer.IsConnected)
                     {
-                        var line = reader.ReadLine();
+                        var readTask = reader.ReadLineAsync();
+                        var line = readTask.GetAwaiter().GetResult();
                         if (line == null) break;
 
                         ProcessIncomingMessage(line);
                     }
                 }
             }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                if (_isDisposed || token.IsCancellationRequested) break;
+            }
             catch (Exception ex)
             {
-                if (!_isDisposed)
+                if (!_isDisposed && !token.IsCancellationRequested)
                 {
                     StatusChanged?.Invoke($"[IPC Server Error] {ex.Message}");
                 }
             }
             finally
             {
-                if (IsConnected)
+                if (_isConnected)
                 {
-                    IsConnected = false;
+                    _isConnected = false;
                     try { ClientDisconnected?.Invoke(); } catch { }
                 }
 
@@ -98,7 +118,10 @@ public class NamedPipeLogServer : IDisposable
                 try { pipeServer?.Dispose(); } catch { }
             }
 
-            Thread.Sleep(300);
+            if (!token.IsCancellationRequested && !_isDisposed)
+            {
+                Thread.Sleep(50);
+            }
         }
     }
 
@@ -111,36 +134,34 @@ public class NamedPipeLogServer : IDisposable
             var jobj = JObject.Parse(json);
             var type = jobj["msgType"]?.ToString();
             var payload = jobj["payload"];
-            if (type != null && payload != null)
+            if (type == null || payload == null) return;
+
+            switch (type)
             {
-                var payloadJson = payload.ToString();
-                switch (type)
-                {
-                    case "log":
-                        var log = JsonHelper.Deserialize<LogMessageDto>(payloadJson);
-                        if (log != null)
-                        {
-                            try { LogReceived?.Invoke(log); } catch { }
-                        }
-                        break;
-                    case "heartbeat":
-                        var hb = JsonHelper.Deserialize<HeartbeatDto>(payloadJson);
-                        if (hb != null)
-                        {
-                            try { HeartbeatReceived?.Invoke(hb); } catch { }
-                        }
-                        break;
-                    case "crash":
-                        var crash = JsonHelper.Deserialize<CrashReportDto>(payloadJson);
-                        if (crash != null)
-                        {
-                            try { CrashReportReceived?.Invoke(crash); } catch { }
-                        }
-                        break;
-                }
+                case "log":
+                    var log = payload.ToObject<LogMessageDto>(PayloadSerializer);
+                    if (log != null)
+                    {
+                        try { LogReceived?.Invoke(log); } catch { }
+                    }
+                    break;
+                case "heartbeat":
+                    var hb = payload.ToObject<HeartbeatDto>(PayloadSerializer);
+                    if (hb != null)
+                    {
+                        try { HeartbeatReceived?.Invoke(hb); } catch { }
+                    }
+                    break;
+                case "crash":
+                    var crash = payload.ToObject<CrashReportDto>(PayloadSerializer);
+                    if (crash != null)
+                    {
+                        try { CrashReportReceived?.Invoke(crash); } catch { }
+                    }
+                    break;
             }
         }
-        catch (Exception)
+        catch
         {
             // Ignore malformed packets
         }
@@ -150,14 +171,23 @@ public class NamedPipeLogServer : IDisposable
     {
         if (_isDisposed) return;
         _isDisposed = true;
-        _cts?.Cancel();
-        IsConnected = false;
+        try { _cts?.Cancel(); } catch { }
+        _isConnected = false;
         try { _currentServerStream?.Dispose(); } catch { }
+
+        try
+        {
+            if (_serverThread != null && _serverThread.IsAlive && _serverThread != Thread.CurrentThread)
+            {
+                _serverThread.Join(1500);
+            }
+        }
+        catch { }
     }
 
     public void Dispose()
     {
         Stop();
-        _cts?.Dispose();
+        try { _cts?.Dispose(); } catch { }
     }
 }

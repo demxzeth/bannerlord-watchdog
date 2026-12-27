@@ -1,18 +1,21 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Bannerlord.Watchdog.Cli.Diagnostics;
 using Bannerlord.Watchdog.Cli.Ui;
 using Bannerlord.Watchdog.Shared.Ipc;
 using Bannerlord.Watchdog.Shared.Models;
+using Bannerlord.Watchdog.Shared.Utils;
 
 namespace Bannerlord.Watchdog.Cli;
 
-public class ProcessWatchdog
+public class ProcessWatchdog : IDisposable
 {
     private static readonly string[] LauncherNames = new[]
     {
@@ -21,6 +24,13 @@ public class ProcessWatchdog
         "BLSE.Launcher"
     };
 
+    private static readonly string[] GameNames = new[]
+    {
+        "Bannerlord.Native",
+        "Bannerlord"
+    };
+
+    private readonly object _stateLock = new();
     private readonly GameInstallationInfo _gameInfo;
     private readonly NamedPipeLogServer _pipeServer;
     private readonly ModManager _modManager;
@@ -30,8 +40,10 @@ public class ProcessWatchdog
     private bool _freezeWarned;
     private bool _freezeDumpWritten;
     private int _lastReportedLauncherPid = -1;
+    private int _lastHandledCrashPid = -1;
     private bool _isClientConnected;
-    private volatile bool _crashReportPending;
+    private bool _crashReportPending;
+    private bool _disposed;
 
     public ProcessWatchdog(GameInstallationInfo gameInfo, NamedPipeLogServer pipeServer)
     {
@@ -60,53 +72,68 @@ public class ProcessWatchdog
 
         while (!token.IsCancellationRequested)
         {
-            // If a crash report arrived from the in-game module and IPC dropped, show the recovery menu immediately
-            if (_crashReportPending && !_isClientConnected && _lastReport != null)
+            // Check if a managed crash report arrived via IPC and the client disconnected
+            CrashReportDto? pendingReport = null;
+            int crashedPid = 0;
+            lock (_stateLock)
             {
-                _crashReportPending = false;
-                var report = _lastReport;
-                _lastReport = null;
-                ConsoleRenderer.ClearSpinnerLine();
-                InteractiveRecoveryMenu.ShowCrashPrompt(report, _gameInfo, _modManager, LaunchGame);
+                if (_crashReportPending && !_isClientConnected && _lastReport != null)
+                {
+                    _crashReportPending = false;
+                    pendingReport = _lastReport;
+                    _lastReport = null;
+                    crashedPid = SafeGetPid(_gameProcess);
+                    if (crashedPid > 0) _lastHandledCrashPid = crashedPid;
+                }
+            }
+
+            if (pendingReport != null)
+            {
+                // Release the crashed process handle BEFORE showing the menu so [4] Restart keeps its new process handle!
                 ReplaceTrackedProcess(null);
+                ConsoleRenderer.ClearSpinnerLine();
+                ShowRecoveryMenu(pendingReport);
                 continue;
             }
 
-            // If we are currently tracking Bannerlord.exe shim, switch to Bannerlord.Native once it spawns
-            if (_gameProcess != null && !_gameProcess.HasExited &&
-                _gameProcess.ProcessName.Equals("Bannerlord", StringComparison.OrdinalIgnoreCase))
+            // Switch from Bannerlord.exe shim to Bannerlord.Native once it spawns
+            if (_gameProcess != null && !SafeHasExited(_gameProcess) &&
+                string.Equals(SafeGetProcessName(_gameProcess), "Bannerlord", StringComparison.OrdinalIgnoreCase))
             {
-                var nativeProc = FindFirstProcess("Bannerlord.Native");
+                var nativeProc = FindFirstProcess("Bannerlord.Native", excludePid: _lastHandledCrashPid);
                 if (nativeProc != null)
                 {
                     ReplaceTrackedProcess(nativeProc);
-                    ConsoleRenderer.PrintStatus($"Focused on primary game engine: Bannerlord.Native [PID: {_gameProcess.Id}]", ConsoleColor.Green);
+                    ConsoleRenderer.PrintStatus($"Focused on primary game engine: Bannerlord.Native [PID: {SafeGetPid(_gameProcess)}]", ConsoleColor.Green);
                 }
             }
 
-            if (_gameProcess == null || _gameProcess.HasExited)
+            if (_gameProcess == null || SafeHasExited(_gameProcess))
             {
-                if (_gameProcess != null && _gameProcess.HasExited)
+                if (_gameProcess != null && SafeHasExited(_gameProcess))
                 {
-                    // Check if Bannerlord.Native is still running before treating shim exit as game exit
-                    var nativeStillRunning = FindFirstProcess("Bannerlord.Native");
+                    var nativeStillRunning = FindFirstProcess("Bannerlord.Native", excludePid: _lastHandledCrashPid);
                     if (nativeStillRunning != null)
                     {
                         ReplaceTrackedProcess(nativeStillRunning);
-                        ConsoleRenderer.PrintStatus($"Switching to active game process Bannerlord.Native [PID: {_gameProcess.Id}]", ConsoleColor.Green);
+                        ConsoleRenderer.PrintStatus($"Switching to active game process Bannerlord.Native [PID: {SafeGetPid(_gameProcess)}]", ConsoleColor.Green);
                         continue;
                     }
 
-                    int exitCode = 0;
-                    int exitedPid = 0;
-                    try { exitedPid = _gameProcess.Id; } catch { }
-                    try { exitCode = _gameProcess.ExitCode; } catch { exitCode = 1; }
-
+                    int exitedPid = SafeGetPid(_gameProcess);
+                    int exitCode = SafeGetExitCode(_gameProcess);
                     ReplaceTrackedProcess(null);
-                    HandleProcessExit(exitCode, exitedPid);
+
+                    if (exitedPid > 0 && exitedPid == _lastHandledCrashPid)
+                    {
+                        _lastHandledCrashPid = -1;
+                    }
+                    else
+                    {
+                        HandleProcessExit(exitCode, exitedPid);
+                    }
                 }
 
-                // Wait for next game run
                 await WaitForGameProcessAsync(token);
             }
 
@@ -115,6 +142,19 @@ public class ProcessWatchdog
         }
 
         ReplaceTrackedProcess(null);
+    }
+
+    private void ShowRecoveryMenu(CrashReportDto report)
+    {
+        ConsoleRenderer.SuppressLiveLogs = true;
+        try
+        {
+            InteractiveRecoveryMenu.ShowCrashPrompt(report, _gameInfo, _modManager, LaunchGame);
+        }
+        finally
+        {
+            ConsoleRenderer.SuppressLiveLogs = false;
+        }
     }
 
     private void ReplaceTrackedProcess(Process? next)
@@ -126,11 +166,66 @@ public class ProcessWatchdog
         _gameProcess = next;
     }
 
-    /// <summary>
-    /// Returns the first matching Process and disposes all remaining Process handles to prevent Win32 handle leaks.
-    /// </summary>
-    private static Process? FindFirstProcess(string processName)
+    private static bool SafeHasExited(Process? proc)
     {
+        if (proc == null) return true;
+        try
+        {
+            return proc.HasExited;
+        }
+        catch (Win32Exception)
+        {
+            // Process may be running elevated; verify liveness via PID lookup
+            try
+            {
+                using var check = Process.GetProcessById(proc.Id);
+                return false;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static int SafeGetPid(Process? proc)
+    {
+        if (proc == null) return 0;
+        try { return proc.Id; } catch { return 0; }
+    }
+
+    private static string SafeGetProcessName(Process? proc)
+    {
+        if (proc == null) return string.Empty;
+        try { return proc.ProcessName; } catch { return string.Empty; }
+    }
+
+    private static int SafeGetExitCode(Process? proc)
+    {
+        if (proc == null) return 1;
+        try { return proc.ExitCode; } catch { return 1; }
+    }
+
+    /// <summary>
+    /// Finds a running game/launcher process by name on Windows, or by parsing /proc/&lt;pid&gt;/cmdline on Linux/SteamOS
+    /// (working around the 15-character /proc/&lt;pid&gt;/comm kernel limit under Proton).
+    /// Disposes all unused Process handles.
+    /// </summary>
+    private static Process? FindFirstProcess(string processName, int excludePid = -1)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            return FindProcessByLinuxCmdline(processName, excludePid);
+        }
+
         Process[] procs;
         try
         {
@@ -141,40 +236,126 @@ public class ProcessWatchdog
             return null;
         }
 
-        if (procs.Length == 0) return null;
-
-        var chosen = procs[0];
-        for (int i = 1; i < procs.Length; i++)
+        Process? chosen = null;
+        foreach (var p in procs)
         {
-            try { procs[i].Dispose(); } catch { }
+            if (chosen == null && SafeGetPid(p) != excludePid)
+            {
+                chosen = p;
+            }
+            else
+            {
+                try { p.Dispose(); } catch { }
+            }
         }
         return chosen;
     }
 
+    private static Process? FindProcessByLinuxCmdline(string targetName, int excludePid)
+    {
+        var needle = targetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            ? targetName
+            : targetName + ".exe";
+
+        try
+        {
+            foreach (var dir in Directory.GetDirectories("/proc"))
+            {
+                var pidStr = Path.GetFileName(dir);
+                if (!int.TryParse(pidStr, out int pid) || pid == excludePid) continue;
+
+                try
+                {
+                    var cmdlinePath = Path.Combine(dir, "cmdline");
+                    if (!File.Exists(cmdlinePath)) continue;
+
+                    var raw = File.ReadAllText(cmdlinePath);
+                    if (string.IsNullOrEmpty(raw)) continue;
+
+                    // Proton cmdlines are NUL-separated and may contain Windows backslashes or forward slashes
+                    var tokens = raw.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+                    foreach (var tok in tokens)
+                    {
+                        var fileName = tok.Replace('\\', '/');
+                        var slashIdx = fileName.LastIndexOf('/');
+                        if (slashIdx >= 0) fileName = fileName.Substring(slashIdx + 1);
+
+                        if (string.Equals(fileName, needle, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(fileName, targetName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return Process.GetProcessById(pid);
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+
+        return null;
+    }
+
     private void LaunchGame()
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            ConsoleRenderer.PrintStatus("Launching Bannerlord via Steam (Proton): steam://rungameid/261550", ConsoleColor.Cyan);
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "xdg-open",
+                    ArgumentList = { "steam://rungameid/261550" },
+                    UseShellExecute = false
+                });
+                lock (_stateLock)
+                {
+                    _lastHeartbeat = DateTime.UtcNow;
+                    _freezeWarned = false;
+                    _freezeDumpWritten = false;
+                    _lastHandledCrashPid = -1;
+                }
+            }
+            catch (Exception ex)
+            {
+                ConsoleRenderer.PrintStatus($"[ERROR] Could not launch via Steam: {ex.Message}", ConsoleColor.Red);
+            }
+            return;
+        }
+
         var targetExe = _gameInfo.HasBlse && !string.IsNullOrEmpty(_gameInfo.BlseExePath)
             ? _gameInfo.BlseExePath
             : _gameInfo.ExePath;
 
         ConsoleRenderer.PrintStatus($"Launching game: {targetExe}", ConsoleColor.Cyan);
 
-        var startInfo = new ProcessStartInfo
+        try
         {
-            FileName = targetExe,
-            WorkingDirectory = _gameInfo.BinDir,
-            UseShellExecute = true
-        };
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = targetExe,
+                WorkingDirectory = _gameInfo.BinDir,
+                UseShellExecute = true
+            };
 
-        var started = Process.Start(startInfo);
-        ReplaceTrackedProcess(started);
+            var started = Process.Start(startInfo);
+            ReplaceTrackedProcess(started);
 
-        if (_gameProcess != null)
+            if (_gameProcess != null)
+            {
+                ConsoleRenderer.PrintStatus($"Game process launched [PID: {SafeGetPid(_gameProcess)}]", ConsoleColor.Green);
+                lock (_stateLock)
+                {
+                    _lastHeartbeat = DateTime.UtcNow;
+                    _freezeWarned = false;
+                    _freezeDumpWritten = false;
+                    _lastHandledCrashPid = -1;
+                }
+            }
+        }
+        catch (Exception ex)
         {
-            ConsoleRenderer.PrintStatus($"Game process launched [PID: {_gameProcess.Id}]", ConsoleColor.Green);
-            _lastHeartbeat = DateTime.UtcNow;
-            _freezeWarned = false;
-            _freezeDumpWritten = false;
+            ConsoleRenderer.PrintStatus($"[ERROR] Failed to launch Bannerlord: {ex.Message}", ConsoleColor.Red);
         }
     }
 
@@ -185,71 +366,72 @@ public class ProcessWatchdog
 
         while (!token.IsCancellationRequested)
         {
-            // If a crash report arrived while we were still waiting (e.g. game ran inside Launcher process), exit wait immediately
-            if (_crashReportPending && !_isClientConnected)
+            bool connected;
+            bool crashPending;
+            lock (_stateLock)
+            {
+                connected = _isClientConnected;
+                crashPending = _crashReportPending;
+            }
+
+            if (crashPending && !connected)
             {
                 break;
             }
 
-            // If in-game IPC module connected, lock onto the active host process immediately
-            if (_isClientConnected)
+            if (connected)
             {
-                var hostProc = FindFirstProcess("Bannerlord.Native")
-                               ?? FindFirstProcess("Bannerlord")
-                               ?? FindFirstProcess("TaleWorlds.MountAndBlade.Launcher")
-                               ?? FindFirstProcess("Launcher.Native")
-                               ?? FindFirstProcess("BLSE.Launcher");
+                var hostProc = FindFirstProcess("Bannerlord.Native", _lastHandledCrashPid)
+                               ?? FindFirstProcess("Bannerlord", _lastHandledCrashPid)
+                               ?? FindFirstProcess("TaleWorlds.MountAndBlade.Launcher", _lastHandledCrashPid)
+                               ?? FindFirstProcess("Launcher.Native", _lastHandledCrashPid)
+                               ?? FindFirstProcess("BLSE.Launcher", _lastHandledCrashPid);
                 if (hostProc != null)
                 {
                     ConsoleRenderer.ClearSpinnerLine();
                     ReplaceTrackedProcess(hostProc);
-                    ConsoleRenderer.PrintStatus($"[LOCKED] Attached to host process {_gameProcess!.ProcessName} [PID: {_gameProcess.Id}]", ConsoleColor.Green);
-                    _lastHeartbeat = DateTime.UtcNow;
-                    _freezeWarned = false;
-                    _freezeDumpWritten = false;
+                    ConsoleRenderer.PrintStatus($"[LOCKED] Attached to host process {SafeGetProcessName(_gameProcess)} [PID: {SafeGetPid(_gameProcess)}]", ConsoleColor.Green);
+                    lock (_stateLock)
+                    {
+                        _lastHeartbeat = DateTime.UtcNow;
+                        _freezeWarned = false;
+                        _freezeDumpWritten = false;
+                    }
                     break;
                 }
             }
 
-            // 1. Check for actual game engine first (Bannerlord.Native preferred over Bannerlord shim)
-            var nativeProc = FindFirstProcess("Bannerlord.Native");
-            if (nativeProc != null)
+            foreach (var gameName in GameNames)
             {
-                ConsoleRenderer.ClearSpinnerLine();
-                ReplaceTrackedProcess(nativeProc);
-                ConsoleRenderer.PrintStatus($"[LOCKED] Attached to Bannerlord.Native [PID: {_gameProcess!.Id}]", ConsoleColor.Green);
-                _lastHeartbeat = DateTime.UtcNow;
-                _freezeWarned = false;
-                _freezeDumpWritten = false;
-                _lastReportedLauncherPid = -1;
-                break;
+                var gameProc = FindFirstProcess(gameName, _lastHandledCrashPid);
+                if (gameProc != null)
+                {
+                    ConsoleRenderer.ClearSpinnerLine();
+                    ReplaceTrackedProcess(gameProc);
+                    ConsoleRenderer.PrintStatus($"[LOCKED] Attached to {gameName} [PID: {SafeGetPid(_gameProcess)}]", ConsoleColor.Green);
+                    lock (_stateLock)
+                    {
+                        _lastHeartbeat = DateTime.UtcNow;
+                        _freezeWarned = false;
+                        _freezeDumpWritten = false;
+                        _lastReportedLauncherPid = -1;
+                    }
+                    return;
+                }
             }
 
-            var bannerlordProc = FindFirstProcess("Bannerlord");
-            if (bannerlordProc != null)
-            {
-                ConsoleRenderer.ClearSpinnerLine();
-                ReplaceTrackedProcess(bannerlordProc);
-                ConsoleRenderer.PrintStatus($"[LOCKED] Attached to Bannerlord [PID: {_gameProcess!.Id}]", ConsoleColor.Green);
-                _lastHeartbeat = DateTime.UtcNow;
-                _freezeWarned = false;
-                _freezeDumpWritten = false;
-                _lastReportedLauncherPid = -1;
-                break;
-            }
-
-            // 2. Check for Launcher
             foreach (var launcherName in LauncherNames)
             {
-                using var launcher = FindFirstProcess(launcherName);
+                using var launcher = FindFirstProcess(launcherName, _lastHandledCrashPid);
                 if (launcher != null)
                 {
-                    if (launcher.Id != _lastReportedLauncherPid)
+                    int pid = SafeGetPid(launcher);
+                    if (pid != _lastReportedLauncherPid)
                     {
                         ConsoleRenderer.ClearSpinnerLine();
-                        _lastReportedLauncherPid = launcher.Id;
+                        _lastReportedLauncherPid = pid;
                         launcherShown = true;
-                        ConsoleRenderer.PrintStatus($"[LAUNCHER] Detected {launcherName} [PID: {launcher.Id}] — waiting for Play...", ConsoleColor.Cyan);
+                        ConsoleRenderer.PrintStatus($"[LAUNCHER] Detected {launcherName} [PID: {pid}] — waiting for Play...", ConsoleColor.Cyan);
                     }
                     break;
                 }
@@ -267,29 +449,45 @@ public class ProcessWatchdog
 
     private void CheckHeartbeatFreeze()
     {
-        // Do not raise false freeze alerts once a crash report has already been intercepted
-        if (_crashReportPending || _lastReport != null) return;
-        if (_gameProcess == null || _gameProcess.HasExited) return;
+        bool shouldWarn = false;
+        bool shouldDump = false;
+        double elapsedMs = 0;
 
-        if (_pipeServer.IsConnected && _lastHeartbeat != DateTime.MinValue)
+        lock (_stateLock)
         {
-            var elapsed = (DateTime.UtcNow - _lastHeartbeat).TotalMilliseconds;
-            if (elapsed > IpcConstants.FreezeThresholdMs && !_freezeWarned)
+            if (_crashReportPending || _lastReport != null) return;
+            if (!_pipeServer.IsConnected || _lastHeartbeat == DateTime.MinValue) return;
+
+            elapsedMs = (DateTime.UtcNow - _lastHeartbeat).TotalMilliseconds;
+            if (elapsedMs > IpcConstants.FreezeThresholdMs && !_freezeWarned)
             {
                 _freezeWarned = true;
-                ConsoleRenderer.PrintStatus($"[FREEZE ALERT] Main thread unresponsive for >{elapsed / 1000:F1}s — possible deadlock or infinite loop!", ConsoleColor.Magenta);
+                shouldWarn = true;
             }
-
-            // Auto-capture a live MiniDump if frozen for > 20s while process is still alive
-            if (elapsed > 20000 && !_freezeDumpWritten)
+            if (elapsedMs > 20000 && !_freezeDumpWritten)
             {
                 _freezeDumpWritten = true;
-                ConsoleRenderer.PrintStatus("[MINIDUMP] Capturing live memory snapshot of frozen game process...", ConsoleColor.Yellow);
-                var dumpPath = MiniDumpWriter.WriteDump(_gameProcess, "reports");
-                if (!string.IsNullOrEmpty(dumpPath))
-                {
-                    ConsoleRenderer.PrintStatus($"[MINIDUMP] Saved live dump: {dumpPath}", ConsoleColor.Green);
-                }
+                shouldDump = true;
+            }
+        }
+
+        if (_gameProcess == null || SafeHasExited(_gameProcess)) return;
+
+        if (shouldWarn)
+        {
+            ConsoleRenderer.ClearSpinnerLine();
+            ConsoleRenderer.PrintStatus($"[FREEZE ALERT] Main thread unresponsive for >{elapsedMs / 1000:F1}s — possible deadlock or infinite loop!", ConsoleColor.Magenta);
+        }
+
+        if (shouldDump)
+        {
+            ConsoleRenderer.ClearSpinnerLine();
+            ConsoleRenderer.PrintStatus("[MINIDUMP] Capturing live memory snapshot of frozen game process...", ConsoleColor.Yellow);
+            var reportsDir = Path.Combine(AppContext.BaseDirectory, "reports");
+            var dumpPath = MiniDumpWriter.WriteDump(_gameProcess, reportsDir);
+            if (!string.IsNullOrEmpty(dumpPath))
+            {
+                ConsoleRenderer.PrintStatus($"[MINIDUMP] Saved live dump: {dumpPath}", ConsoleColor.Green);
             }
         }
     }
@@ -299,11 +497,27 @@ public class ProcessWatchdog
         ConsoleRenderer.ClearSpinnerLine();
         ConsoleRenderer.PrintStatus($"Game process exited. Return code: {exitCode} (0x{exitCode:X8})", exitCode == 0 ? ConsoleColor.Cyan : ConsoleColor.Red);
 
-        if (_lastReport != null)
+        CrashReportDto? managedReport;
+        lock (_stateLock)
         {
-            _crashReportPending = false;
-            InteractiveRecoveryMenu.ShowCrashPrompt(_lastReport, _gameInfo, _modManager, LaunchGame);
+            managedReport = _lastReport;
             _lastReport = null;
+            _crashReportPending = false;
+        }
+
+        // H4: Fallback to emergency JSON saved by SubModule if IPC disconnected before sending
+        if (managedReport == null && exitCode != 0)
+        {
+            managedReport = TryLoadRecentEmergencyReport();
+            if (managedReport != null)
+            {
+                ConsoleRenderer.PrintStatus($"[RECOVERY] Loaded emergency crash report saved by SubModule: {managedReport.ExceptionType}", ConsoleColor.Yellow);
+            }
+        }
+
+        if (managedReport != null)
+        {
+            ShowRecoveryMenu(managedReport);
         }
         else if (exitCode != 0)
         {
@@ -336,7 +550,6 @@ public class ProcessWatchdog
                 }
             }
 
-            // Inspect engine logs for exact failure message
             if (engineLogs.Count > 0)
             {
                 foreach (var log in engineLogs)
@@ -364,22 +577,74 @@ public class ProcessWatchdog
                 }
             }
 
-            InteractiveRecoveryMenu.ShowCrashPrompt(nativeReport, _gameInfo, _modManager, LaunchGame);
+            ShowRecoveryMenu(nativeReport);
         }
     }
 
-    private static List<string> ReadLatestEngineLogs(int processId)
+    private CrashReportDto? TryLoadRecentEmergencyReport()
+    {
+        try
+        {
+            var candidateDirs = new List<string>();
+            if (!string.IsNullOrEmpty(_gameInfo.LauncherDataPath))
+            {
+                // <Docs>\Mount and Blade II Bannerlord\Configs\LauncherData.xml -> ..\WatchdogReports
+                var docsGameDir = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(_gameInfo.LauncherDataPath)!, ".."));
+                candidateDirs.Add(Path.Combine(docsGameDir, "WatchdogReports"));
+            }
+            if (OperatingSystem.IsWindows())
+            {
+                candidateDirs.Add(Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                    "Mount and Blade II Bannerlord",
+                    "WatchdogReports"));
+            }
+            candidateDirs.Add(Path.Combine(Path.GetTempPath(), "BannerlordWatchdog", "reports"));
+
+            foreach (var dir in candidateDirs.Distinct())
+            {
+                if (!Directory.Exists(dir)) continue;
+
+                var latest = Directory.GetFiles(dir, "crash_*.json")
+                    .Select(f => new FileInfo(f))
+                    .Where(f => (DateTime.UtcNow - f.LastWriteTimeUtc).TotalSeconds <= 60)
+                    .OrderByDescending(f => f.LastWriteTimeUtc)
+                    .FirstOrDefault();
+
+                if (latest != null)
+                {
+                    var json = File.ReadAllText(latest.FullName, Encoding.UTF8);
+                    return JsonHelper.Deserialize<CrashReportDto>(json);
+                }
+            }
+        }
+        catch { }
+
+        return null;
+    }
+
+    private List<string> ReadLatestEngineLogs(int processId)
     {
         var result = new List<string>();
         try
         {
-            var logDirs = new[]
+            var logDirs = new List<string>();
+            if (!string.IsNullOrEmpty(_gameInfo.EngineLogsDir))
             {
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Mount and Blade II Bannerlord", "logs"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Mount and Blade II Bannerlord", "Configs")
-            };
+                logDirs.Add(_gameInfo.EngineLogsDir);
+            }
+            if (!string.IsNullOrEmpty(_gameInfo.LauncherDataPath))
+            {
+                var configDir = Path.GetDirectoryName(_gameInfo.LauncherDataPath);
+                if (!string.IsNullOrEmpty(configDir)) logDirs.Add(configDir);
+            }
+            if (OperatingSystem.IsWindows())
+            {
+                logDirs.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Mount and Blade II Bannerlord", "logs"));
+                logDirs.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Mount and Blade II Bannerlord", "Configs"));
+            }
 
-            foreach (var dir in logDirs)
+            foreach (var dir in logDirs.Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal))
             {
                 if (!Directory.Exists(dir)) continue;
 
@@ -394,32 +659,63 @@ public class ProcessWatchdog
 
                 foreach (var file in query)
                 {
-                    try
-                    {
-                        using var fs = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                        using var reader = new StreamReader(fs, System.Text.Encoding.UTF8);
-                        var lines = new List<string>();
-                        string? line;
-                        while ((line = reader.ReadLine()) != null)
-                        {
-                            if (!string.IsNullOrWhiteSpace(line)) lines.Add(line);
-                        }
-                        result.AddRange(lines.Skip(Math.Max(0, lines.Count - 25)));
-                    }
-                    catch { }
+                    result.AddRange(ReadTailLines(file.FullName, maxLines: 25, maxTailBytes: 65536));
                 }
             }
         }
         catch { }
 
-        return result.Distinct().ToList();
+        return result;
+    }
+
+    private static List<string> ReadTailLines(string filePath, int maxLines, int maxTailBytes)
+    {
+        var lines = new List<string>();
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (fs.Length > maxTailBytes)
+            {
+                fs.Seek(-maxTailBytes, SeekOrigin.End);
+            }
+
+            using var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            if (fs.Position > 0)
+            {
+                // Discard partial first line after seek
+                reader.ReadLine();
+            }
+
+            var queue = new Queue<string>(maxLines);
+            string? line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                if (queue.Count >= maxLines) queue.Dequeue();
+                queue.Enqueue(line);
+            }
+
+            lines.AddRange(queue);
+        }
+        catch { }
+
+        return lines;
     }
 
     private void OnClientConnected()
     {
-        if (!_isClientConnected)
+        bool announce = false;
+        lock (_stateLock)
         {
-            _isClientConnected = true;
+            if (!_isClientConnected)
+            {
+                _isClientConnected = true;
+                announce = true;
+            }
+        }
+
+        if (announce && !ConsoleRenderer.SuppressLiveLogs)
+        {
             ConsoleRenderer.ClearSpinnerLine();
             ConsoleRenderer.PrintStatus("[IPC LINK ESTABLISHED] In-game BannerlordWatchdog telemetry online.", ConsoleColor.Green);
         }
@@ -427,9 +723,18 @@ public class ProcessWatchdog
 
     private void OnClientDisconnected()
     {
-        if (_isClientConnected)
+        bool announce = false;
+        lock (_stateLock)
         {
-            _isClientConnected = false;
+            if (_isClientConnected)
+            {
+                _isClientConnected = false;
+                announce = true;
+            }
+        }
+
+        if (announce && !ConsoleRenderer.SuppressLiveLogs)
+        {
             ConsoleRenderer.ClearSpinnerLine();
             ConsoleRenderer.PrintStatus("[IPC LINK CLOSED] Connection to in-game module terminated.", ConsoleColor.DarkYellow);
         }
@@ -437,7 +742,7 @@ public class ProcessWatchdog
 
     private void OnStatusChanged(string status)
     {
-        if (status.IndexOf("Error", StringComparison.OrdinalIgnoreCase) >= 0)
+        if (status.IndexOf("Error", StringComparison.OrdinalIgnoreCase) >= 0 && !ConsoleRenderer.SuppressLiveLogs)
         {
             ConsoleRenderer.ClearSpinnerLine();
             ConsoleRenderer.PrintStatus(status, ConsoleColor.Red);
@@ -446,23 +751,48 @@ public class ProcessWatchdog
 
     private void OnLogReceived(LogMessageDto log)
     {
+        if (ConsoleRenderer.SuppressLiveLogs) return;
         ConsoleRenderer.ClearSpinnerLine();
         ConsoleRenderer.RenderLog(log);
     }
 
     private void OnHeartbeatReceived(HeartbeatDto hb)
     {
-        _lastHeartbeat = DateTime.UtcNow;
-        _freezeWarned = false;
-        _freezeDumpWritten = false;
+        lock (_stateLock)
+        {
+            _lastHeartbeat = DateTime.UtcNow;
+            _freezeWarned = false;
+            _freezeDumpWritten = false;
+        }
         ConsoleRenderer.RenderHeartbeat(hb);
     }
 
     private void OnCrashReportReceived(CrashReportDto report)
     {
-        _lastReport = report;
-        _crashReportPending = true;
-        ConsoleRenderer.ClearSpinnerLine();
-        ConsoleRenderer.PrintStatus($"[CRASH INTERCEPTED] {report.ExceptionType} -> Culprit: {report.CulpritModName ?? "Unidentified / Core"}", ConsoleColor.Red);
+        lock (_stateLock)
+        {
+            _lastReport = report;
+            _crashReportPending = true;
+        }
+        if (!ConsoleRenderer.SuppressLiveLogs)
+        {
+            ConsoleRenderer.ClearSpinnerLine();
+            ConsoleRenderer.PrintStatus($"[CRASH INTERCEPTED] {report.ExceptionType} -> Culprit: {report.CulpritModName ?? "Unidentified / Core"}", ConsoleColor.Red);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        _pipeServer.LogReceived -= OnLogReceived;
+        _pipeServer.HeartbeatReceived -= OnHeartbeatReceived;
+        _pipeServer.CrashReportReceived -= OnCrashReportReceived;
+        _pipeServer.ClientConnected -= OnClientConnected;
+        _pipeServer.ClientDisconnected -= OnClientDisconnected;
+        _pipeServer.StatusChanged -= OnStatusChanged;
+
+        ReplaceTrackedProcess(null);
     }
 }

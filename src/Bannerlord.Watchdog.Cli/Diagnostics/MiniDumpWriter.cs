@@ -39,6 +39,12 @@ public static class MiniDumpWriter
 
     public static string? WriteDump(Process process, string outputDir)
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            Console.WriteLine("[MiniDumpWriter] Live Win32 MiniDump is only supported on Windows (or inside Proton).");
+            return null;
+        }
+
         try
         {
             Directory.CreateDirectory(outputDir);

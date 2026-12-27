@@ -19,9 +19,18 @@ public class NamedPipeLogClient : IDisposable
     private Thread? _workerThread;
     private NamedPipeClientStream? _pipeClient;
     private StreamWriter? _writer;
-    private bool _isDisposed;
+    private volatile bool _isDisposed;
 
-    public bool IsConnected => _pipeClient != null && _pipeClient.IsConnected;
+    public bool IsConnected
+    {
+        get
+        {
+            lock (_writeLock)
+            {
+                return _pipeClient != null && _pipeClient.IsConnected;
+            }
+        }
+    }
 
     public NamedPipeLogClient(string pipeName = IpcConstants.PipeName)
     {
@@ -80,7 +89,11 @@ public class NamedPipeLogClient : IDisposable
         }
 
         _sendQueue.Enqueue(json);
-        try { _enqueueEvent.Set(); } catch { }
+        try
+        {
+            if (!_isDisposed) _enqueueEvent.Set();
+        }
+        catch { }
     }
 
     private void Enqueue<T>(string msgType, T payload)
@@ -99,46 +112,87 @@ public class NamedPipeLogClient : IDisposable
         });
 
         _sendQueue.Enqueue(json);
-        try { _enqueueEvent.Set(); } catch { }
+        try
+        {
+            if (!_isDisposed) _enqueueEvent.Set();
+        }
+        catch { }
     }
 
     private void WorkerThreadMain()
     {
         var token = _cts?.Token ?? CancellationToken.None;
+        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
         while (!token.IsCancellationRequested && !_isDisposed)
         {
             try
             {
-                if (_pipeClient == null || !_pipeClient.IsConnected)
+                bool needsConnect;
+                lock (_writeLock)
+                {
+                    needsConnect = _pipeClient == null || !_pipeClient.IsConnected;
+                }
+
+                if (needsConnect)
                 {
                     CleanupConnection();
-                    _pipeClient = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.None);
-                    _pipeClient.Connect(1000);
-                    _writer = new StreamWriter(_pipeClient, Encoding.UTF8, 65536) { AutoFlush = true };
+                    if (token.IsCancellationRequested || _isDisposed) break;
+
+                    var client = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                    client.Connect(1000);
+
+                    if (token.IsCancellationRequested || _isDisposed)
+                    {
+                        try { client.Dispose(); } catch { }
+                        break;
+                    }
+
+                    var writer = new StreamWriter(client, utf8NoBom, 65536) { AutoFlush = true };
+                    lock (_writeLock)
+                    {
+                        if (_isDisposed)
+                        {
+                            try { writer.Dispose(); } catch { }
+                            try { client.Dispose(); } catch { }
+                            break;
+                        }
+                        _pipeClient = client;
+                        _writer = writer;
+                    }
                 }
 
                 if (_sendQueue.IsEmpty)
                 {
+                    if (_isDisposed || token.IsCancellationRequested) break;
                     _enqueueEvent.WaitOne(500);
                 }
 
-                if (_pipeClient != null && _pipeClient.IsConnected && _writer != null)
+                while (!token.IsCancellationRequested && !_isDisposed && _sendQueue.TryPeek(out var message))
                 {
-                    while (_sendQueue.TryDequeue(out var message))
+                    bool sent = false;
+                    lock (_writeLock)
                     {
-                        lock (_writeLock)
-                        {
-                            if (_writer == null || _pipeClient == null || !_pipeClient.IsConnected) break;
-                            _writer.WriteLine(message);
-                        }
+                        if (_writer == null || _pipeClient == null || !_pipeClient.IsConnected) break;
+                        _writer.WriteLine(message);
+                        sent = true;
+                    }
+
+                    if (sent)
+                    {
+                        _sendQueue.TryDequeue(out _);
+                    }
+                    else
+                    {
+                        break;
                     }
                 }
             }
             catch (TimeoutException)
             {
                 CleanupConnection();
-                Thread.Sleep(1000);
+                if (token.IsCancellationRequested || _isDisposed) break;
+                Thread.Sleep(500);
             }
             catch (ObjectDisposedException)
             {
@@ -147,7 +201,8 @@ public class NamedPipeLogClient : IDisposable
             catch (Exception)
             {
                 CleanupConnection();
-                Thread.Sleep(1000);
+                if (token.IsCancellationRequested || _isDisposed) break;
+                Thread.Sleep(500);
             }
         }
 
@@ -174,6 +229,15 @@ public class NamedPipeLogClient : IDisposable
         try { _cts?.Cancel(); } catch { }
         try { _enqueueEvent.Set(); } catch { }
         CleanupConnection();
+
+        try
+        {
+            if (_workerThread != null && _workerThread.IsAlive && _workerThread != Thread.CurrentThread)
+            {
+                _workerThread.Join(1500);
+            }
+        }
+        catch { }
 
         try { _enqueueEvent.Dispose(); } catch { }
         try { _cts?.Dispose(); } catch { }
